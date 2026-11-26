@@ -24,6 +24,7 @@ the "How it's measured" tab.
 
 from __future__ import annotations
 
+import importlib
 import io
 import tempfile
 from datetime import date
@@ -38,6 +39,27 @@ from student_tracker import activity_report
 from student_tracker.parsers import activity_log as p_activity
 from student_tracker.parsers import grade_centre as p_grade
 from student_tracker.parsers import roster as p_roster
+
+
+def _fresh(module):
+    """Reload `module` if its file changed since it was loaded.
+
+    Streamlit Cloud keeps imported modules in memory across redeploys, so a
+    push that changes student_tracker would otherwise keep running the old
+    code (e.g. AttributeError on a new name) until the app is rebooted.
+    """
+    stamp = Path(module.__file__).stat().st_mtime
+    if getattr(module, "_loaded_mtime", None) != stamp:
+        module = importlib.reload(module)
+        module._loaded_mtime = stamp
+    return module
+
+
+p_activity, p_grade, p_roster, am, activity_report = (
+    _fresh(m) for m in (p_activity, p_grade, p_roster, am, activity_report)
+)
+# Passed to the cached parsers so a changed parser doesn't serve old results.
+SRC_STAMP = tuple(m._loaded_mtime for m in (p_activity, p_grade, p_roster))
 
 st.set_page_config(page_title="Student Engagement Tracker", layout="wide")
 
@@ -66,17 +88,17 @@ def _tmp(data: bytes, suffix: str) -> str:
 
 
 @st.cache_data(show_spinner=False)
-def parse_activity(data: bytes, name: str) -> dict:
+def parse_activity(data: bytes, name: str, src_stamp: tuple) -> dict:
     return p_activity.parse(io.BytesIO(data), filename=name)
 
 
 @st.cache_data(show_spinner=False)
-def parse_class_list(data: bytes, name: str) -> pd.DataFrame:
+def parse_class_list(data: bytes, name: str, src_stamp: tuple) -> pd.DataFrame:
     return p_roster.parse(data, name)
 
 
 @st.cache_data(show_spinner=False)
-def parse_grade_centre(data: bytes, name: str) -> dict:
+def parse_grade_centre(data: bytes, name: str, src_stamp: tuple) -> dict:
     return p_grade.parse(_tmp(data, Path(name).suffix))
 
 
@@ -182,7 +204,7 @@ if not activity_files:
 events_parts, metas, problems = [], [], []
 for f in activity_files:
     try:
-        parsed = parse_activity(f.getvalue(), f.name)
+        parsed = parse_activity(f.getvalue(), f.name, SRC_STAMP)
     except Exception as e:  # bad file: report and carry on with the rest
         problems.append(f"**{f.name}** - {e}")
         continue
@@ -206,7 +228,7 @@ rosters: dict[str, pd.DataFrame] = {}
 file_notes = []
 for f in class_files or []:
     try:
-        cls = parse_class_list(f.getvalue(), f.name)
+        cls = parse_class_list(f.getvalue(), f.name, SRC_STAMP)
     except Exception as e:
         st.warning(f"Class list **{f.name}** skipped - {e}")
         continue
@@ -230,7 +252,7 @@ for f in class_files or []:
 grades: dict[str, dict] = {}
 for f in grade_files or []:
     try:
-        g = parse_grade_centre(f.getvalue(), f.name)
+        g = parse_grade_centre(f.getvalue(), f.name, SRC_STAMP)
     except Exception as e:
         st.warning(f"Grade Centre **{f.name}** skipped - {e}")
         continue
