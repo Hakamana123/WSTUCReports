@@ -98,6 +98,37 @@ def as_pct(df: pd.DataFrame, cols) -> pd.DataFrame:
     return df
 
 
+FLAG_ICON = {am.FLAG_KEEPS_LEAVING: "🚪", am.FLAG_SKIMMED: "⏩", am.FLAG_OPENED_LEFT: "↩️"}
+FLAG_ORDER = {f: i for i, f in enumerate(am.FLAGS)}
+
+
+def show_flag_table(df: pd.DataFrame, with_student: bool = True, height: int = 400) -> None:
+    """Student x item rows from item_engagement, flagged ones."""
+    out = df.copy()
+    out["flag"] = out["flag"].map(lambda f: f"{FLAG_ICON.get(f, '')} {f}")
+    cols = (["student_code", "Name"] if with_student else []) + [
+        "flag", "item", "kind", "opens", "time_s", "class_median_s", "exits", "last_opened"]
+    if with_student:
+        out["Name"] = out["student_code"].map(names)
+    cols = [c for c in cols if c in out.columns]
+    st.dataframe(
+        out[cols], width="stretch", hide_index=True, height=height,
+        column_config={
+            "student_code": "Student ID",
+            "flag": "What happened",
+            "item": st.column_config.TextColumn("Item", width="large"),
+            "kind": "Type",
+            "opens": st.column_config.NumberColumn("Times opened", help="Visits in which they opened it"),
+            "time_s": st.column_config.NumberColumn("Their time (s)", format="%.0f",
+                                                    help="Total across every open. Blank = never timed (they left straight after)"),
+            "class_median_s": st.column_config.NumberColumn("Class median (s)", format="%.0f",
+                                                            help="Typical total time for students who opened it"),
+            "exits": st.column_config.NumberColumn("Visits ended here"),
+            "last_opened": st.column_config.DatetimeColumn("Last opened", format="DD MMM"),
+        },
+    )
+
+
 def fmt_pct(x: float) -> str:
     return f"{x * 100:.0f}%"
 
@@ -236,6 +267,16 @@ active_days = st.sidebar.number_input("Engaged = visited within (days)", 1, 30, 
 lapse_days = st.sidebar.number_input(
     "Lapsed = no visit for more than (days)", int(active_days) + 1, 60, max(14, int(active_days) + 1),
 )
+skim_seconds = st.sidebar.number_input(
+    "Skimmed = under (seconds) on an item", 5, 300, 30, step=5,
+    help="Total time across every time the student opened the item.",
+)
+ignore_quick = st.sidebar.checkbox(
+    "Leave items nearly everyone skims out of student counts", value=True,
+    help=f"Items {am.QUICK_SHARE:.0%}+ of the students who opened them skimmed or left (Zoom links, "
+         "module menus, often discussion boards) don't single anyone out, so they're left out of each "
+         "student's counts. They still show in the By item table.",
+)
 
 # ------------------------------------------------------------------
 # Subject selection + compute
@@ -256,7 +297,26 @@ def compute(subject: str) -> dict:
         students = students.merge(summary, on="student_code", how="left")
     content = am.content_table(ev, len(enrolled_codes))
     funnel, matrix = am.assessment_progress(ev, enrolled_codes, grade_sub)
+
+    ie = am.item_engagement(ev, int(skim_seconds))
+    ie = ie[ie["student_code"].isin(enrolled_codes)]
+    skim_items_all = am.skim_by_item(ie)
+    quick = am.quick_items(skim_items_all) if ignore_quick else set()
+    ie_view = ie[~ie["item"].isin(quick)]
+    skim_items = skim_items_all.copy()
+    if not skim_items.empty:
+        skim_items["class_wide"] = skim_items["item"].isin(am.quick_items(skim_items_all))
+    if not skim_items_all.empty:
+        ie_view = ie_view.merge(
+            skim_items_all[["item", "median_time_s"]].rename(columns={"median_time_s": "class_median_s"}),
+            on="item", how="left",
+        )
+    students = students.merge(am.skim_by_student(ie_view), on="student_code", how="left")
+    for c in ["skimmed_items", "keeps_leaving_items", "opened_left_items", "flagged_items"]:
+        students[c] = students[c].fillna(0).astype(int)
+    students["flagged_share"] = students["flagged_share"].fillna(0.0)
     return {
+        "ie": ie_view, "skim_items": skim_items, "quick": quick,
         "ev": ev, "sessions": sessions, "students": students,
         "enrolled_codes": enrolled_codes, "content": content,
         "funnel": funnel, "matrix": matrix,
@@ -306,7 +366,7 @@ if K["not_on_list"]:
         "usually a withdrawal. They're shown as **Not on class list** and left out of the class figures."
     )
 
-tab_names = ["Overview", "Students", "Content", "Assessments", "Timing"]
+tab_names = ["Overview", "Students", "Skims & exits", "Content", "Assessments", "Timing"]
 if len(subjects) > 1:
     tab_names.append("Compare subjects")
 tab_names += ["Export", "How it's measured"]
@@ -399,7 +459,8 @@ with tabs["Students"]:
 
     cols = ["segment", "student_code", "display_name", "attend_type", "last_seen",
             "days_since_last", "sessions", "sessions_last_7d", "sessions_prev_7d",
-            "active_days", "est_hours", "avg_session_min", "bounce_rate", "coverage",
+            "active_days", "est_hours", "avg_session_min", "bounced_visits", "bounce_rate",
+            "flagged_items", "coverage",
             "items_opened", "announcements_read", "submissions_logged",
             "assessments_submitted", "submission_rate", "avg_score_pct"]
     cols = [c for c in cols if c in view.columns]
@@ -419,7 +480,10 @@ with tabs["Students"]:
             "active_days": st.column_config.NumberColumn("Days active"),
             "est_hours": st.column_config.NumberColumn("Est. hours", format="%.1f", help="Lower bound"),
             "avg_session_min": st.column_config.NumberColumn("Avg visit (min)", format="%.1f"),
+            "bounced_visits": st.column_config.NumberColumn("Bounced visits", help="Visits where they opened nothing"),
             "bounce_rate": st.column_config.ProgressColumn("Bounce rate", format="%.0f%%", min_value=0, max_value=100),
+            "flagged_items": st.column_config.NumberColumn(
+                "Skimmed / left items", help="Items they skimmed or kept leaving from - see the Skims & exits tab"),
             "coverage": st.column_config.ProgressColumn("Coverage", format="%.0f%%", min_value=0, max_value=100,
                                                         help="Share of the subject's items opened"),
             "items_opened": st.column_config.NumberColumn("Items opened"),
@@ -440,12 +504,16 @@ with tabs["Students"]:
     )
     row = students[students["student_code"] == pick].iloc[0]
     sev = R["ev"][R["ev"]["student_code"] == pick]
-    pc = st.columns([1.6, 1, 1, 1, 1])
+    pc = st.columns([1.6, 1, 1, 1, 1, 1, 1])
     pc[0].metric(f"{SEGMENT_ICON[str(row['segment'])]} Segment", str(row["segment"]))
     pc[1].metric("Last visit", f"{row['last_seen']:%d %b}" if pd.notna(row.get("last_seen")) else "never")
     pc[2].metric("Visits", int(row["sessions"]))
-    pc[3].metric("Est. time", fmt_hours(float(row["est_hours"])))
-    pc[4].metric("Coverage", fmt_pct(float(row["coverage"])))
+    pc[3].metric("Bounced visits", int(row["bounced_visits"]),
+                 help="Visits where they entered the subject and opened nothing")
+    pc[4].metric("Est. time", fmt_hours(float(row["est_hours"])))
+    pc[5].metric("Coverage", fmt_pct(float(row["coverage"])))
+    pc[6].metric("Skimmed / left", int(row["flagged_items"]),
+                 help="Items they skimmed or kept leaving from - listed below")
 
     if sev.empty:
         st.info("No clicks in the activity export for this student.")
@@ -486,6 +554,113 @@ with tabs["Students"]:
             not_opened = [i for i in R["content"]["item"] if i not in opened] if not R["content"].empty else []
             st.markdown(f"**Not yet opened** ({len(not_opened)} of {len(R['content'])} items)")
             st.dataframe(pd.DataFrame({"Item": not_opened}), width="stretch", hide_index=True, height=200)
+
+        mine = R["ie"][(R["ie"]["student_code"] == pick) & (R["ie"]["flag"] != "")]
+        st.markdown(f"**Skimmed or left straight away** ({len(mine)} items)")
+        if mine.empty:
+            st.caption("Nothing flagged - they spent at least "
+                       f"{skim_seconds}s on every timed item they opened.")
+        else:
+            show_flag_table(mine.sort_values(["flag", "time_s"], key=lambda s: s.map(FLAG_ORDER) if s.name == "flag" else s),
+                            with_student=False, height=min(300, 40 + 35 * len(mine)))
+
+# ------------------------------------------------------------------
+# Skims & exits
+# ------------------------------------------------------------------
+
+with tabs["Skims & exits"]:
+    st.caption(
+        "Where students open something and barely stay, or keep walking out of the subject. "
+        f"🚪 **{am.FLAG_KEEPS_LEAVING}** - {am.FLAG_HELP[am.FLAG_KEEPS_LEAVING].format(n=am.KEEPS_LEAVING_MIN, s=skim_seconds)}. "
+        f"⏩ **{am.FLAG_SKIMMED}** - {am.FLAG_HELP[am.FLAG_SKIMMED].format(s=skim_seconds)}. "
+        f"↩️ **{am.FLAG_OPENED_LEFT}** - {am.FLAG_HELP[am.FLAG_OPENED_LEFT]}. "
+        "External tools and SCORM modules aren't included - time there isn't recorded."
+    )
+    ie_v = R["ie"]
+    flagged = ie_v[ie_v["flag"] != ""]
+    visited = students[students["_on_roster"] & students["_in_log"]]
+    heavy_bouncers = visited[(visited["sessions"] >= 4) & (visited["bounce_rate"] >= 0.5)]
+
+    k = st.columns(4)
+    k[0].metric("Visits that bounced", fmt_pct(K["bounce_rate"]),
+                help="Visits where the student entered the subject and opened nothing.")
+    k[1].metric("Bounce on half+ visits", len(heavy_bouncers),
+                help="Students with at least 4 visits, half or more of which opened nothing.")
+    k[2].metric("Keep leaving an item",
+                flagged.loc[flagged["flag"] == am.FLAG_KEEPS_LEAVING, "student_code"].nunique(),
+                help="Students with at least one 🚪 item.")
+    k[3].metric("Typical share skimmed / left",
+                fmt_pct(float(visited["flagged_share"].median())) if len(visited) else "-",
+                help="Median, across students, of the share of items they opened that were flagged.")
+    if R["quick"]:
+        with st.expander(f"{len(R['quick'])} item(s) nearly everyone skims - left out of the student counts"):
+            st.markdown("\n".join(f"- {i}" for i in sorted(R["quick"])))
+            st.caption("They're still in **By item** below, marked *Nearly everyone skims*. "
+                       "Untick the setting in the sidebar to count them per student too.")
+
+    st.markdown("#### By student")
+    bys = visited.sort_values(["flagged_items", "bounce_rate"], ascending=False)
+    st.dataframe(
+        as_pct(bys[["student_code", "display_name", "segment", "sessions", "bounced_visits", "bounce_rate",
+                    "keeps_leaving_items", "skimmed_items", "opened_left_items", "flagged_share"]],
+               ["bounce_rate", "flagged_share"]).assign(
+            segment=lambda d: d["segment"].astype(str).map(lambda x: f"{SEGMENT_ICON.get(x, '')} {x}")),
+        width="stretch", hide_index=True, height=380,
+        column_config={
+            "student_code": "Student ID", "display_name": "Name", "segment": "Segment",
+            "sessions": "Visits", "bounced_visits": "Bounced visits",
+            "bounce_rate": st.column_config.ProgressColumn("Bounce rate", format="%.0f%%", min_value=0, max_value=100),
+            "keeps_leaving_items": st.column_config.NumberColumn("🚪 Keeps leaving"),
+            "skimmed_items": st.column_config.NumberColumn("⏩ Skimmed"),
+            "opened_left_items": st.column_config.NumberColumn("↩️ Opened once, left"),
+            "flagged_share": st.column_config.ProgressColumn(
+                "Share of items opened", format="%.0f%%", min_value=0, max_value=100,
+                help="Flagged items as a share of the items they opened"),
+        },
+    )
+
+    st.markdown("#### By item")
+    si = R["skim_items"]
+    if si.empty:
+        st.info("No timed items to show.")
+    else:
+        st.dataframe(
+            as_pct(si[["item", "kind", "students", "median_time_s", "keeps_leaving", "skimmed",
+                       "opened_left", "flagged_share", "class_wide"]], ["flagged_share"]),
+            width="stretch", hide_index=True, height=380,
+            column_config={
+                "class_wide": st.column_config.CheckboxColumn(
+                    "Nearly everyone skims",
+                    help=f"{am.QUICK_SHARE:.0%}+ of the students who opened it (min {am.QUICK_MIN_STUDENTS}) "
+                         "skimmed or left - a class-wide pattern, worth a look at the item itself"),
+                "item": st.column_config.TextColumn("Item", width="large"),
+                "kind": "Type",
+                "students": st.column_config.NumberColumn("Students who opened it"),
+                "median_time_s": st.column_config.NumberColumn("Median time (s)", format="%.0f",
+                                                               help="Median of each student's total time on it"),
+                "keeps_leaving": st.column_config.NumberColumn("🚪 Keep leaving"),
+                "skimmed": st.column_config.NumberColumn("⏩ Skimmed"),
+                "opened_left": st.column_config.NumberColumn("↩️ Opened once, left"),
+                "flagged_share": st.column_config.ProgressColumn(
+                    "Share flagged", format="%.0f%%", min_value=0, max_value=100,
+                    help="Share of the students who opened it who skimmed it or left"),
+            },
+        )
+
+    st.markdown("#### Detail")
+    d1, d2 = st.columns([1, 2])
+    who = d1.selectbox(
+        "Student", ["(everyone)"] + sorted(flagged["student_code"].unique(), key=lambda c: names.get(c) or c),
+        format_func=lambda c: c if c == "(everyone)" else f"{names.get(c) or '(no name)'} - {c}",
+    )
+    which = d2.multiselect("What happened", am.FLAGS, default=am.FLAGS,
+                           format_func=lambda f: f"{FLAG_ICON[f]} {f}")
+    det = flagged[flagged["flag"].isin(which)]
+    if who != "(everyone)":
+        det = det[det["student_code"] == who]
+    det = det.sort_values(["flag", "student_code"], key=lambda s: s.map(FLAG_ORDER) if s.name == "flag" else s)
+    show_flag_table(det)
+    st.caption(f"{len(det)} student-item rows.")
 
 # ------------------------------------------------------------------
 # Content
@@ -723,6 +898,14 @@ with tabs["Export"]:
         "Content": R["content"],
         "Assessment funnel": R["funnel"],
         "Assessment progress": out_matrix,
+        "Skims & exits": R["ie"][R["ie"]["flag"] != ""].assign(
+            Name=lambda d: d["student_code"].map(names)
+        )[["student_code", "Name", "flag", "item", "kind", "opens", "time_s", "class_median_s", "exits", "last_opened"]
+          if "class_median_s" in R["ie"].columns else ["student_code", "flag", "item"]].rename(columns={
+            "student_code": "Student ID", "flag": "What happened", "item": "Item", "kind": "Type",
+            "opens": "Times opened", "time_s": "Their time (s)", "class_median_s": "Class median (s)",
+            "exits": "Visits ended here", "last_opened": "Last opened"}),
+        "Skims by item": R["skim_items"],
         "Visits": out_sessions,
         "Weekly": R["weekly"].drop(columns=["week"]) if not R["weekly"].empty else R["weekly"],
     }
@@ -755,6 +938,7 @@ anyone stayed. Everything below is built from those timestamps.
 | **Coverage** | Share of the subject's items (those anyone opened) a student has opened. |
 | **Announcement reach** | Share of the class who opened at least one announcement on vUWS. Email reads aren't counted. |
 | **Segments** | 🟢 Engaged - visited in the last {active_days} days · 🟡 Fading - last visit {active_days + 1}-{lapse_days} days ago · 🟠 Lapsed - no visit for more than {lapse_days} days · 🔴 Never visited - on the class list, no clicks · ⚪ Not on class list - clicks but not enrolled (usually withdrawn). Counted back from the **As at** date. |
+| **Skims & exits** | Per student and item, leaving out External tool / SCORM items. Their time = total gap to the next click across every time they opened it. 🚪 *Keeps leaving from here* - ended {am.KEEPS_LEAVING_MIN}+ visits straight after opening it and never reached {skim_seconds}s on it. ⏩ *Skimmed* - under {skim_seconds}s in total. ↩️ *Opened once, then left* - one open, it ended the visit, so time is unknown. *Nearly everyone skims* - items where {am.QUICK_SHARE:.0%}+ of the students who opened them (min {am.QUICK_MIN_STUDENTS}) were flagged. That's a class-wide pattern (a Zoom link, a module menu, often a discussion board), so by default it's left out of each student's counts but still shown in **By item**. |
 | **Assessment stages** | Items are linked to an assessment by "Assessment <number>" in the title. *About page* = "About Assessment N". *Submission point* = the vUWS submission link or the external (Turnitin) link. *Submitted* = Grade Centre entry if uploaded (any mark, or Satisfactory/Complete text), otherwise a submit click in the log. Resubmission links and Q&A forums aren't stages. |
 | **Days first-open → submit** | From first opening anything for that assessment to the first submit click. Only where submit clicks are logged. |
 

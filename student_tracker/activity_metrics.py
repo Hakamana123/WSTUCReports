@@ -140,6 +140,7 @@ def student_summary(
         base["sessions"] = sg.size()
         base["est_hours"] = sg["minutes"].sum() / 60
         base["bounce_rate"] = sg["bounce"].mean()
+        base["bounced_visits"] = sg["bounce"].sum()
         base["avg_session_min"] = sg["minutes"].mean()
         recent = sessions[sessions["start"] >= end - pd.Timedelta(days=7)]
         prior = sessions[
@@ -169,7 +170,7 @@ def student_summary(
         out["_on_roster"] = True
         out["display_name"] = out.get("log_name")
 
-    for c in ["clicks", "sessions", "active_days", "items_opened",
+    for c in ["clicks", "sessions", "bounced_visits", "active_days", "items_opened",
               "announcements_read", "submissions_logged",
               "sessions_last_7d", "sessions_prev_7d"]:
         if c in out.columns:
@@ -240,6 +241,117 @@ def content_table(ev: pd.DataFrame, roster_size: int) -> pd.DataFrame:
 def students_not_opened(ev: pd.DataFrame, item: str, roster_codes: list[str]) -> list[str]:
     opened = set(ev.loc[(ev["event"] == "CONTENT_ACCESS") & (ev["item"] == item), "student_code"])
     return [s for s in roster_codes if s not in opened]
+
+
+# ------------------------------------------------------------------
+# Skims and exits (items a student barely spent time on)
+# ------------------------------------------------------------------
+
+FLAG_SKIMMED = "Skimmed"
+FLAG_KEEPS_LEAVING = "Keeps leaving from here"
+FLAG_OPENED_LEFT = "Opened once, then left"
+FLAGS = [FLAG_KEEPS_LEAVING, FLAG_SKIMMED, FLAG_OPENED_LEFT]
+FLAG_HELP = {
+    FLAG_KEEPS_LEAVING: "Ended {n}+ visits straight after opening it, and never spent {s}s+ on it",
+    FLAG_SKIMMED: "Under {s}s on it in total, across every time they opened it",
+    FLAG_OPENED_LEFT: "Opened it once and the visit ended there - time on it unknown",
+}
+KEEPS_LEAVING_MIN = 2
+# An item most of the class gets through in seconds (a Zoom link, a PDF
+# download, a module menu) is quick by design, not a sign of skimming.
+QUICK_SHARE = 0.75
+QUICK_MIN_STUDENTS = 3
+
+
+def quick_items(by_item: pd.DataFrame) -> set[str]:
+    """Items where QUICK_SHARE+ of the (QUICK_MIN_STUDENTS+) students who
+    opened them were flagged."""
+    if by_item.empty:
+        return set()
+    q = by_item[(by_item["flagged_share"] >= QUICK_SHARE) & (by_item["students"] >= QUICK_MIN_STUDENTS)]
+    return set(q["item"])
+
+
+def item_engagement(ev: pd.DataFrame, skim_seconds: int = 30) -> pd.DataFrame:
+    """One row per student x item opened, with time spent and a flag.
+
+    time_s    total measured time on the item (sum of gaps to the next
+              click). NaN when no open could be timed (every open was the
+              last click of a visit).
+    exits     visits that ended on this item
+    flag      FLAG_KEEPS_LEAVING - ended KEEPS_LEAVING_MIN+ visits on it and
+                                   never reached skim_seconds on it
+              FLAG_SKIMMED       - timed, under skim_seconds in total
+              FLAG_OPENED_LEFT   - one open, it ended the visit, untimed
+              ""                 - none of the above
+    External tool / SCORM items are left out: time there isn't recorded and
+    leaving vUWS for Turnitin is expected.
+    """
+    c = ev[(ev["event"] == "CONTENT_ACCESS") & ~ev["is_external"]]
+    cols = ["student_code", "item", "kind", "opens", "clicks", "time_s",
+            "exits", "first_opened", "last_opened", "flag"]
+    if c.empty:
+        return pd.DataFrame(columns=cols)
+    g = c.groupby(["student_code", "item"])
+    t = g.agg(
+        kind=("kind", "first"),
+        opens=("session_id", "nunique"),
+        clicks=("ts", "size"),
+        time_s=("dwell_s", lambda s: s.sum(min_count=1)),
+        first_opened=("ts", "min"),
+        last_opened=("ts", "max"),
+    )
+    t["exits"] = c[c["is_exit"]].groupby(["student_code", "item"])["session_id"].nunique()
+    t["exits"] = t["exits"].fillna(0).astype(int)
+    t = t.reset_index()
+
+    short = t["time_s"].isna() | (t["time_s"] < skim_seconds)
+    keeps_leaving = (t["exits"] >= KEEPS_LEAVING_MIN) & short
+    skimmed = t["time_s"].notna() & (t["time_s"] < skim_seconds)
+    opened_left = (t["opens"] == 1) & (t["exits"] == 1) & t["time_s"].isna()
+    t["flag"] = ""
+    t.loc[opened_left, "flag"] = FLAG_OPENED_LEFT
+    t.loc[skimmed, "flag"] = FLAG_SKIMMED
+    t.loc[keeps_leaving, "flag"] = FLAG_KEEPS_LEAVING
+    return t[cols]
+
+
+def skim_by_student(ie: pd.DataFrame) -> pd.DataFrame:
+    """Per student: how many items fall under each flag."""
+    if ie.empty:
+        return pd.DataFrame(columns=["student_code", "skimmed_items", "keeps_leaving_items",
+                                     "opened_left_items", "flagged_items", "flagged_share"])
+    counts = pd.crosstab(ie["student_code"], ie["flag"]).reindex(columns=FLAGS, fill_value=0)
+    out = pd.DataFrame({
+        "skimmed_items": counts[FLAG_SKIMMED],
+        "keeps_leaving_items": counts[FLAG_KEEPS_LEAVING],
+        "opened_left_items": counts[FLAG_OPENED_LEFT],
+    })
+    out["flagged_items"] = out.sum(axis=1)
+    out["flagged_share"] = out["flagged_items"] / ie.groupby("student_code").size()
+    return out.reset_index()
+
+
+def skim_by_item(ie: pd.DataFrame) -> pd.DataFrame:
+    """Per item: how many of the students who opened it skimmed or left."""
+    if ie.empty:
+        return pd.DataFrame()
+    g = ie.groupby("item")
+    out = g.agg(
+        kind=("kind", "first"),
+        students=("student_code", "nunique"),
+        median_time_s=("time_s", "median"),
+    )
+    for name, flag in [("keeps_leaving", FLAG_KEEPS_LEAVING), ("skimmed", FLAG_SKIMMED),
+                       ("opened_left", FLAG_OPENED_LEFT)]:
+        out[name] = ie[ie["flag"] == flag].groupby("item").size()
+    out = out.fillna({"keeps_leaving": 0, "skimmed": 0, "opened_left": 0})
+    for c in ["keeps_leaving", "skimmed", "opened_left"]:
+        out[c] = out[c].astype(int)
+    out["flagged_share"] = (out["keeps_leaving"] + out["skimmed"] + out["opened_left"]) / out["students"]
+    return out.reset_index().sort_values(
+        ["flagged_share", "students"], ascending=False
+    ).reset_index(drop=True)
 
 
 # ------------------------------------------------------------------
