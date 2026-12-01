@@ -9,16 +9,41 @@ Run with:
 
 Then open the URL it prints (usually http://localhost:8501) in a browser.
 """
+import importlib
 import io
 import re
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 import xlrd
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+
+from student_tracker import activity_engagement as ae
+from student_tracker.parsers import activity_log as p_activity
+
+
+def dfmt(d, fmt):
+    """strftime with %-d (day without leading zero) on every OS - Windows'
+    strftime rejects %-d, which only works on Linux/macOS."""
+    return d.strftime(fmt.replace('%-d', str(d.day)))
+
+
+def _fresh(module):
+    """Reload `module` if its file changed since it was loaded (Streamlit Cloud
+    keeps imported modules across redeploys - see pages/3_Student_Tracker.py)."""
+    stamp = Path(module.__file__).stat().st_mtime
+    if getattr(module, "_loaded_mtime", None) != stamp:
+        module = importlib.reload(module)
+        module._loaded_mtime = stamp
+    return module
+
+
+ae, p_activity = _fresh(ae), _fresh(p_activity)
 
 # ===========================================================================
 # CONSTANTS
@@ -1513,19 +1538,19 @@ def build_workbook(subject_code, students, login, hits, seg, current_week, prev_
     w1_start, w1_end = week_date_range(1)
     curr_start, curr_end = week_date_range(current_week)
     if is_partial:
-        curr_label = f'W{current_week} ({curr_start.strftime("%b %-d")}-{latest_date.strftime("%-d")}, {curr_days}d partial)'
+        curr_label = f'W{current_week} ({dfmt(curr_start, "%b %-d")}-{dfmt(latest_date, "%-d")}, {curr_days}d partial)'
     else:
-        curr_label = f'W{current_week} ({curr_start.strftime("%b %-d")}-{curr_end.strftime("%-d")}, 7d)'
+        curr_label = f'W{current_week} ({dfmt(curr_start, "%b %-d")}-{dfmt(curr_end, "%-d")}, 7d)'
     if prev_key:
         prev_start, prev_end = week_date_range(current_week - 1)
-        prev_label = f'W{current_week - 1} ({prev_start.strftime("%b %-d")}-{prev_end.strftime("%-d")}, 7d)'
+        prev_label = f'W{current_week - 1} ({dfmt(prev_start, "%b %-d")}-{dfmt(prev_end, "%-d")}, 7d)'
     else:
         prev_label = '(none)'
-    week_descriptions = ', '.join(f'W{i}={week_date_range(i)[0].strftime("%b %-d")}-{week_date_range(i)[1].strftime("%-d")}' for i in range(1, current_week + 1))
+    week_descriptions = ', '.join(f'W{i}={dfmt(week_date_range(i)[0], "%b %-d")}-{dfmt(week_date_range(i)[1], "%-d")}' for i in range(1, current_week + 1))
 
     seg_descriptions = {
         'S1': f'Never engaged: never logged in at all (or no login record) AND zero hits across pre-teaching and W1 through W{current_week}.',
-        'S2': f'Pre-teaching ghosts: zero hits across teaching weeks (W1+) AND either had usage-file hits before {w1_start.strftime("%b %-d")} (direct evidence) or a last login before {w1_start.strftime("%b %-d")} per the login report.',
+        'S2': f'Pre-teaching ghosts: zero hits across teaching weeks (W1+) AND either had usage-file hits before {dfmt(w1_start, "%b %-d")} (direct evidence) or a last login before {dfmt(w1_start, "%b %-d")} per the login report.',
         'S3': 'W1 early drop-offs: last login fell in W1 and they have not returned in the current login window.',
         'S4': f'Active then absent in W{current_week}: had hits in a previous week but zero in W{current_week} to date. Split into "Just Dropped" (W{current_week-1}>0) and "Long Silent" (W1-W{current_week-2} active, W{current_week-1}+W{current_week} zero).' if current_week >= 3 else f'Active then absent in W{current_week}.',
         'S5': f'Late arrivals + W{current_week-1} returners: zero hits in W{current_week-1} but appearing in W{current_week}.' if current_week > 1 else 'Late arrivals: appearing in W1.',
@@ -1539,7 +1564,7 @@ def build_workbook(subject_code, students, login, hits, seg, current_week, prev_
     # Summary sheet
     ws = wb.create_sheet('Summary')
     write_tab_header(ws, f'{subject_code} Engagement Report — {curr_label}',
-        f'Login window {login_window}  •  Enrolled {enrolled}  •  Latest data: {latest_date.strftime("%b %-d %Y")}',
+        f'Login window {login_window}  •  Enrolled {enrolled}  •  Latest data: {dfmt(latest_date, "%b %-d %Y")}',
         ('Partial-week run. S4 inflated, S7 understated by timing artefact.' if is_partial else 'Full-week run. Standard segmentation.'), 6)
     write_col_headers(ws, ['Segment','Label','Count','% of Enrolled','Status','Description'], row=5)
     rows = [[code, label, counts[code], counts[code]/enrolled, status, seg_descriptions[code]] for code, label, status in seg_meta]
@@ -1558,7 +1583,7 @@ def build_workbook(subject_code, students, login, hits, seg, current_week, prev_
         s3e = (ds is not None and s3_range[0] <= ds <= s3_range[1] and not iw)
         s4e = (h[curr_key] == 0 and any(h[k] > 0 for k in week_keys[:-1]))
         if s3e and s4e: s3_or_s4_eligible += 1
-    pre_week_descriptions = ', '.join(f'W{i}={week_date_range(i)[0].strftime("%b %-d")}-{week_date_range(i)[1].strftime("%-d")}' for i in range(min_week, 1))
+    pre_week_descriptions = ', '.join(f'W{i}={dfmt(week_date_range(i)[0], "%b %-d")}-{dfmt(week_date_range(i)[1], "%-d")}' for i in range(min_week, 1))
     note_row = total_row + 2
     partial_warning_text = (
         f'PARTIAL WEEK WARNING: W{current_week} has {curr_days} days of data. S4 inflated by timing. S7 understated. S5 includes both true late arrivals and W{current_week-1} returners. Do NOT use S4 list for outreach until W{current_week} closes.'
@@ -1569,7 +1594,7 @@ def build_workbook(subject_code, students, login, hits, seg, current_week, prev_
     ) + [
         f'Comparison pair: {prev_label} vs {curr_label}. Daily averages normalised by actual day count.',
         partial_warning_text,
-        f'Days-since thresholds: S2 ≥ {s2_threshold} days (last login on or before {(w1_start - timedelta(days=1)).strftime("%b %-d")}); S3 in {s3_range[0]}-{s3_range[1]} days (last login {w1_start.strftime("%b %-d")}-{w1_end.strftime("%-d")}).',
+        f'Days-since thresholds: S2 ≥ {s2_threshold} days (last login on or before {dfmt((w1_start - timedelta(days=1)), "%b %-d")}); S3 in {s3_range[0]}-{s3_range[1]} days (last login {dfmt(w1_start, "%b %-d")}-{dfmt(w1_end, "%-d")}).',
         f'S3 / S4 dual-eligible students: {s3_or_s4_eligible}.', f'Students in class list but missing from login report: {sum(1 for s in students if s not in login)}.', 'Leaderboard ranking: hits per enrolled student (weighted engagement, teaching weeks only).']
     for i, n in enumerate(notes):
         is_warning = (n == partial_warning_text)
@@ -1596,7 +1621,7 @@ def build_workbook(subject_code, students, login, hits, seg, current_week, prev_
 
     # S2
     ws, sids = make_seg_tab('S2','Pre-Teaching Ghosts')
-    write_tab_header(ws,'S2 — Pre-Teaching Ghosts',f'{len(sids)} students with zero hits across teaching weeks AND (pre-teaching usage-file activity OR last login pre-{w1_start.strftime("%b %-d")} OR NEVER)',seg_descriptions['S2'],12,'S2')
+    write_tab_header(ws,'S2 — Pre-Teaching Ghosts',f'{len(sids)} students with zero hits across teaching weeks AND (pre-teaching usage-file activity OR last login pre-{dfmt(w1_start, "%b %-d")} OR NEVER)',seg_descriptions['S2'],12,'S2')
     write_col_headers(ws,['Surname','First Name','Student ID','Course','Disc. Class','Disc. Teacher','Email','Pre-Teaching Hits','Total Logins','Days Since','Last Login','Action Required'],row=5)
     rows = []
     for sid in sids:
@@ -1613,7 +1638,7 @@ def build_workbook(subject_code, students, login, hits, seg, current_week, prev_
 
     # S3
     ws, sids = make_seg_tab('S3','W1 Drop-Offs')
-    write_tab_header(ws,'S3 — W1 Early Drop-Offs',f'{len(sids)} students whose last login fell in W1 ({w1_start.strftime("%b %-d")}-{w1_end.strftime("%-d")})',seg_descriptions['S3'],12,'S3')
+    write_tab_header(ws,'S3 — W1 Early Drop-Offs',f'{len(sids)} students whose last login fell in W1 ({dfmt(w1_start, "%b %-d")}-{dfmt(w1_end, "%-d")})',seg_descriptions['S3'],12,'S3')
     write_col_headers(ws,['Surname','First Name','Student ID','Course','Disc. Class','Disc. Teacher','Email','Total Logins','Days Since','Last Login','Risk Level','Action Required'],row=5)
     rows = []
     for sid in sids:
@@ -1786,7 +1811,7 @@ def _build_grouped_report(wb, title_prefix, groups, group_label_col, students, l
     partial_note = ' (PARTIAL)' if is_partial else ''
     write_tab_header(ws,
         f'{title_prefix} — W{current_week}{partial_note}',
-        f'Enrolled {len(students)}  •  {len(groups)} groups  •  Latest data: {latest_date.strftime("%b %-d %Y")}',
+        f'Enrolled {len(students)}  •  {len(groups)} groups  •  Latest data: {dfmt(latest_date, "%b %-d %Y")}',
         f'Segment counts per {group_label_col.lower()}. One sheet per group follows.',
         len(seg_codes) + len(extra_summary_cols) + 3)
 
@@ -2275,10 +2300,19 @@ st.set_page_config(page_title='WSUTC Engagement Report', layout='wide', page_ico
 st.title('WSUTC Student Engagement Report')
 st.caption('Upload Blackboard exports for one subject. Generates an Excel workbook with engagement segmentation.')
 
+@st.cache_data(show_spinner=False)
+def parse_activity_file(data, name, stamp):
+    return p_activity.parse(io.BytesIO(data), filename=name)
+
 with st.expander('Instructions', expanded=False):
     st.markdown(
         'Upload the **class list** (.xls or .xlsx), the **login report** (.xlsx), '
         'and **all relevant usage report files** (.xls).  \n'
+        '**Or a vUWS activity export (.csv)** in the usage files box: it replaces the usage '
+        'files and the login report, and lists every enrolled student, so only the export '
+        'is needed. Add the class list to also get the Program and Class reports. '
+        '"Last login" becomes the last click in this subject and "Total logins" the number '
+        'of visits.  \n'
         '**Grade Centre (.xls, optional):** Four rate tables are shown per report: '
         'Submission, Pass, Resubmission, and Resubmission Pass rates.  \n'
         'Per-student assessment cells show final outcome (green = passed, including via resubmit).  \n'
@@ -2301,48 +2335,120 @@ elif term_choice is not None:
     term_start = TERM_OPTIONS[term_choice]
 
 if term_start:
-    st.caption(f'Week 1 will start on {term_start.strftime("%A, %-d %B %Y")}.')
+    st.caption(f'Week 1 will start on {dfmt(term_start, "%A, %-d %B %Y")}.')
 else:
     st.caption('Pick a term (or a custom date) before generating a report.')
 
 col1, col2 = st.columns(2)
 with col1:
-    classlist_file = st.file_uploader('Class list (.xls / .xlsx)', type=['xls', 'xlsx'], key='cl')
-    login_file = st.file_uploader('Login report (.xlsx)', type=['xlsx'], key='lr')
+    classlist_file = st.file_uploader(
+        'Class list (.xls / .xlsx)', type=['xls', 'xlsx'], key='cl',
+        help='Optional with a vUWS activity export - add it to get the Program and Class reports.',
+    )
+    login_file = st.file_uploader(
+        'Login report (.xlsx)', type=['xlsx'], key='lr',
+        help='Not needed with a vUWS activity export.',
+    )
 with col2:
     usage_files = st.file_uploader(
         'Usage report files (.xls) — upload all that apply',
-        type=['xls'], accept_multiple_files=True, key='uf',
+        type=['xls', 'csv'], accept_multiple_files=True, key='uf',
+        help='Or the vUWS activity export (.csv) instead.',
     )
     gc_file = st.file_uploader('Grade Centre (.xls) — optional', type=['xls'], key='gc')
 
+activity_files = [f for f in usage_files or [] if f.name.lower().endswith('.csv')]
+use_activity = bool(activity_files)
 run_btn = st.button(
     'Generate report', type='primary',
-    disabled=not (term_start and classlist_file and login_file and usage_files),
+    disabled=not (term_start and (use_activity or (classlist_file and login_file and usage_files))),
 )
 
 if run_btn:
     try:
         WEEK1_START = term_start  # drives detect_current_week / bucket_by_week / week_date_range
 
-        with st.spinner('Loading class list...'):
-            subject_code, students = load_classlist(classlist_file.getvalue())
-        st.success(f'**{subject_code}** • {len(students)} enrolled (after exclusions)')
+        if use_activity:
+            login = None  # derived from the clicks once the current week is known
+            parts, rosters, metas = [], [], []
+            for f in activity_files:
+                r = parse_activity_file(f.getvalue(), f.name, p_activity._loaded_mtime)
+                parts.append(r['events'])
+                metas.append(r['meta'])
+                if r['roster'] is not None:
+                    rosters.append(r['roster'])
+            all_ev = pd.concat(parts, ignore_index=True).drop_duplicates(
+                subset=['subject_code', 'student_code', 'ts', 'event', 'item'])
+            all_roster = pd.concat(rosters, ignore_index=True) if rosters else None
+            subjects = sorted(set(all_ev['subject_code']) | (
+                set(all_roster['subject_code']) if all_roster is not None else set()))
+            ignored = [n for n, f in (('the login report', login_file),) if f is not None] + (
+                ['the .xls usage files'] if len(activity_files) < len(usage_files) else [])
+            if ignored:
+                st.info(f'Using the activity export; {" and ".join(ignored)} were left out.')
 
-        with st.spinner('Loading login report...'):
-            login, win_start, win_end = load_login_report(login_file.getvalue())
-        if win_start and win_end:
-            login_window_str = f'{win_start.strftime("%b %-d")} - {win_end.strftime("%b %-d %Y")}'
-            st.info(f'Login window detected: **{login_window_str}**')
+            students = None
+            if classlist_file is not None:
+                with st.spinner('Loading class list...'):
+                    subject_code, students = load_classlist(classlist_file.getvalue())
+                roster_source = 'class list'
+            if len(subjects) == 1:
+                act_subject = subjects[0]
+            elif students is not None and subject_code in subjects:
+                act_subject = subject_code
+            else:
+                st.error('The activity export covers several subjects (' + ', '.join(subjects)
+                         + '). Upload a single-subject export, or the class list for the subject you want.')
+                st.stop()
+            act_events = all_ev[all_ev['subject_code'] == act_subject]
+            act_roster = (all_roster[all_roster['subject_code'] == act_subject]
+                          if all_roster is not None else None)
+            if students is not None:
+                if subject_code == 'UNKNOWN':
+                    subject_code = act_subject
+                if not set(act_events['student_code']) & set(students):
+                    st.warning('The class list shares no students with the activity export - '
+                               'check they are for the same subject.')
+            else:
+                gc_names = ae.grade_centre_names(gc_file.getvalue()) if gc_file is not None else None
+                students, roster_source = ae.build_students(
+                    act_events, act_roster, gc_names, EXCLUDE_SURNAMES)
+                subject_code = act_subject
+            st.success(f'**{subject_code}** • {len(students)} enrolled (after exclusions) • '
+                       f'class from: {roster_source}')
+            if roster_source == ae.ROSTER_LOG_ONLY:
+                st.warning(
+                    'This export has no enrolment list (it is from the older bookmarklet) and '
+                    'no class list or Grade Centre was uploaded, so students who never visited '
+                    'are missing and S1 (Never Engaged) will be empty.'
+                )
+            ends = [m['window_end'] for m in metas if m['window_end']]
+            starts = [m['window_start'] for m in metas if m['window_start']]
+            win_start = min(starts) if starts else None
+            win_end = max(ends) if ends else None
+            login_window_str = ae.window_label(win_start, win_end)
+            merged = ae.daily_hits(act_events)
+            st.write(f'{len(act_events):,} clicks across {len(merged)} days in the activity export.')
+            cap_latest = win_end
         else:
-            login_window_str = 'unknown (could not parse)'
-            st.warning('Could not auto-detect login window from report. Check the file format.')
+            with st.spinner('Loading class list...'):
+                subject_code, students = load_classlist(classlist_file.getvalue())
+            st.success(f'**{subject_code}** • {len(students)} enrolled (after exclusions)')
 
-        with st.spinner(f'Parsing {len(usage_files)} usage file(s)...'):
-            merged = merge_usage_files([f.getvalue() for f in usage_files])
-        st.write(f'Parsed {len(merged)} unique day-records from usage files.')
+            with st.spinner('Loading login report...'):
+                login, win_start, win_end = load_login_report(login_file.getvalue())
+            if win_start and win_end:
+                login_window_str = f'{dfmt(win_start, "%b %-d")} - {dfmt(win_end, "%b %-d %Y")}'
+                st.info(f'Login window detected: **{login_window_str}**')
+            else:
+                login_window_str = 'unknown (could not parse)'
+                st.warning('Could not auto-detect login window from report. Check the file format.')
 
-        cap_latest = win_end if win_end else None
+            with st.spinner(f'Parsing {len(usage_files)} usage file(s)...'):
+                merged = merge_usage_files([f.getvalue() for f in usage_files])
+            st.write(f'Parsed {len(merged)} unique day-records from usage files.')
+
+            cap_latest = win_end if win_end else None
         current_week, days_in, latest = detect_current_week(merged, override_latest=cap_latest)
         if current_week is None:
             st.error(f'No usage data found on or after {WEEK1_START.strftime("%d %b %Y")}. Cannot determine current week.')
@@ -2356,7 +2462,7 @@ if run_btn:
         partial_msg = f' (PARTIAL — {curr_days} days)' if is_partial else ' (full)'
         st.success(
             f'Detected current week: **W{current_week}**{partial_msg}  •  '
-            f'Latest data: **{latest.strftime("%b %-d %Y")}**'
+            f'Latest data: **{dfmt(latest, "%b %-d %Y")}**'
         )
         if current_week == 1:
             st.warning('W1 is the only week with data. S5/S6/S7 will be empty (no comparison week available).')
@@ -2365,7 +2471,11 @@ if run_btn:
         if min_week < 1:
             pre_start, _ = week_date_range(min_week)
             _, pre_end = week_date_range(0)
-            st.info(f'Pre-teaching usage detected: W{min_week} to W0 ({pre_start.strftime("%b %-d")}-{pre_end.strftime("%b %-d")}). Bucketed as extra week columns and used directly in segmentation.')
+            st.info(f'Pre-teaching usage detected: W{min_week} to W0 ({dfmt(pre_start, "%b %-d")}-{dfmt(pre_end, "%b %-d")}). Bucketed as extra week columns and used directly in segmentation.')
+
+        if login is None:
+            week_start, _ = week_date_range(current_week)
+            login = ae.login_summary(act_events, students, as_at=latest, window_start=week_start)
 
         with st.spinner('Computing weekly hits...'):
             hits = bucket_by_week(merged, students, current_week, max_date=latest, min_week=min_week)
@@ -2391,9 +2501,13 @@ if run_btn:
             cols[i].metric(code, counts[code], f'{counts[code]/len(students)*100:.1f}%')
 
         st.subheader('Standing checks')
-        missing = sum(1 for s in students if s not in login)
         st.write(f'• Enrolled: **{len(students)}**')
-        st.write(f'• Missing from login report: **{missing}**')
+        if use_activity:
+            never = sum(1 for s in students if login[s]['never'])
+            st.write(f'• No clicks in the activity export: **{never}**')
+        else:
+            missing = sum(1 for s in students if s not in login)
+            st.write(f'• Missing from login report: **{missing}**')
         st.write(f'• S2 days-since threshold: **>= {s2_thresh}**')
         st.write(f'• S3 days-since range: **{s3_rng[0]}-{s3_rng[1]}**')
         if current_week > 1:

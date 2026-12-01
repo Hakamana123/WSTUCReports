@@ -25,6 +25,12 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+
+def dfmt(d, fmt):
+    """strftime with %-d (day without leading zero) on every OS - Windows'
+    strftime rejects %-d, which only works on Linux/macOS."""
+    return d.strftime(fmt.replace('%-d', str(d.day)))
+
 # ===========================================================================
 # CONSTANTS
 # ===========================================================================
@@ -650,7 +656,7 @@ def build_workbook(subject_code, results, current_week, days_into_week, is_parti
     write_tab_header(
         ws,
         f'{subject_code} — Engagement Pulse Check — W{current_week}{partial_tag}',
-        f'Block start: {block_start.strftime("%b %-d %Y")}  •  Dashboard: {dashboard_date.strftime("%b %-d %Y")}  •  Enrolled: {enrolled}',
+        f'Block start: {dfmt(block_start, "%b %-d %Y")}  •  Dashboard: {dfmt(dashboard_date, "%b %-d %Y")}  •  Enrolled: {enrolled}',
         ('Approximate segmentation based on last-access date only. '
          'S5–S7 (late arrivals, fading, sustained) require weekly hit-count data from usage reports — '
          'use the full Engagement Report Builder for those.'),
@@ -708,7 +714,7 @@ def build_workbook(subject_code, results, current_week, days_into_week, is_parti
     # Notes
     note_row = total_row + 2
     notes = [
-        f'Teaching week: W{current_week} ({ws_start.strftime("%b %-d")} – {ws_end.strftime("%-d")}){"  ⚠ PARTIAL — " + str(days_into_week) + " days of data" if is_partial else ""}',
+        f'Teaching week: W{current_week} ({dfmt(ws_start, "%b %-d")} – {dfmt(ws_end, "%-d")}){"  ⚠ PARTIAL — " + str(days_into_week) + " days of data" if is_partial else ""}',
         f'At risk (S1+S2+S3+S4): {at_risk} ({at_risk / enrolled * 100:.1f}%)',
         f'Students in class list but not in dashboard: {sum(1 for r in results if not r["in_dashboard"])}',
         'This report uses last-access date only. For full S5–S7 segmentation (late arrivals, fading, sustained), '
@@ -972,7 +978,7 @@ def build_class_report(subject_code, results, current_week, days_into_week, is_p
     write_tab_header(
         ws,
         f'{subject_code} — Class Report — W{current_week}{partial_tag}',
-        f'Enrolled {enrolled}  •  {len(classes)} classes  •  Dashboard: {dashboard_date.strftime("%b %-d %Y")}',
+        f'Enrolled {enrolled}  •  {len(classes)} classes  •  Dashboard: {dfmt(dashboard_date, "%b %-d %Y")}',
         'Segment counts per class. One sheet per class follows.',
         len(seg_codes) + 4,
     )
@@ -1378,7 +1384,7 @@ if run_btn:
             dashboard_date = date.today()
             st.warning('Could not detect dashboard export date — using today.')
         else:
-            st.info(f'Dashboard exported: **{dashboard_date.strftime("%b %-d %Y")}**')
+            st.info(f'Dashboard exported: **{dfmt(dashboard_date, "%b %-d %Y")}**')
 
         dashboard_students = sum(1 for k in access_data if k in students)
         st.write(
@@ -1401,7 +1407,7 @@ if run_btn:
         partial_msg = f' ({days_into_week}d partial)' if is_partial else ''
         st.success(
             f'Current week: **W{current_week}**{partial_msg} '
-            f'({ws_start.strftime("%b %-d")} – {ws_end.strftime("%-d")})'
+            f'({dfmt(ws_start, "%b %-d")} – {dfmt(ws_end, "%-d")})'
         )
         if is_partial:
             st.warning(

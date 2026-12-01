@@ -13,6 +13,13 @@ ASSESSMENT_DRAFT.
 The export records WHEN each click happened, never how long the student
 stayed. Time is estimated downstream (see activity_metrics).
 
+ENROLLED rows: exports from the updated bookmarklet (tools/
+vuws_activity_export.js) also carry one row per enrolled student with
+Event = ENROLLED and no date, clicks or not. Those rows become the
+'roster' (the class as vUWS sees it), so students who never visited can be
+counted without a class list. Older exports have no ENROLLED rows and
+'roster' is None.
+
 Cleaning applied here:
   - Staff preview accounts ("<name>_PreviewUser", no Student ID) dropped.
   - Student ID kept as text (no float '.0' artefacts).
@@ -31,6 +38,7 @@ REQUIRED = [
     "Event Date (Sydney)", "Event", "Item Title", "Content Type",
 ]
 DATE_FORMAT = "%d/%m/%Y, %H:%M:%S"
+ENROLLED_EVENT = "ENROLLED"  # one undated row per enrolled student
 WINDOW_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_to_(\d{4}-\d{2}-\d{2})")
 SUBJECT_RE = re.compile(r"^([A-Z]{4}\d{4})")
 
@@ -63,12 +71,15 @@ def parse(source, filename: str | None = None) -> dict:
     `source` is a path or a file-like object. `filename` (optional) is used
     to read the export window from the name when `source` is a buffer.
 
-    Returns {'events': DataFrame, 'meta': dict}.
+    Returns {'events': DataFrame, 'roster': DataFrame | None, 'meta': dict}.
       events columns: subject_code, course_id, course_name, student_code,
         student_name, ts, event, item, content_type, kind, gb_category,
         is_external
+      roster: subject_code, student_code, display_name - one row per
+        ENROLLED student, or None when the export has no ENROLLED rows
       meta: subject_code, course_name, filename, window_start, window_end,
-        rows_read, dropped_preview, dropped_bad_date, students
+        rows_read, dropped_preview, dropped_bad_date, students, enrolled
+        (enrolled is None when the export has no ENROLLED rows)
     """
     if filename is None and isinstance(source, (str, Path)):
         filename = Path(source).name
@@ -87,11 +98,21 @@ def parse(source, filename: str | None = None) -> dict:
     df = df[~preview].copy()
     sid = sid[~preview]
 
-    ts = pd.to_datetime(df["Event Date (Sydney)"], format=DATE_FORMAT, errors="coerce")
-    bad_date = ts.isna()
-
     course_id = df["Course ID"].fillna("").str.strip()
     subj = course_id.str.extract(SUBJECT_RE, expand=False).fillna(course_id)
+
+    is_enrolled = df["Event"].fillna("").str.strip().str.upper() == ENROLLED_EVENT
+    roster = None
+    if is_enrolled.any():
+        roster = pd.DataFrame({
+            "subject_code": subj[is_enrolled],
+            "student_code": sid[is_enrolled],
+            "display_name": name[~preview][is_enrolled],
+        }).drop_duplicates(["subject_code", "student_code"]).reset_index(drop=True)
+    df, sid, subj, course_id = (x[~is_enrolled] for x in (df, sid, subj, course_id))
+
+    ts = pd.to_datetime(df["Event Date (Sydney)"], format=DATE_FORMAT, errors="coerce")
+    bad_date = ts.isna()
 
     out = pd.DataFrame({
         "subject_code": subj,
@@ -128,5 +149,6 @@ def parse(source, filename: str | None = None) -> dict:
         "dropped_preview": int(preview.sum()),
         "dropped_bad_date": int(bad_date.sum()),
         "students": int(out["student_code"].nunique()),
+        "enrolled": None if roster is None else len(roster),
     }
-    return {"events": out, "meta": meta}
+    return {"events": out, "roster": roster, "meta": meta}
