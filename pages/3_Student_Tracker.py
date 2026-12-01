@@ -15,6 +15,10 @@ Inputs (nothing is stored between visits):
      students, names, attend type
   3. Grade Centre export(s) (.xls) - optional; adds submissions and marks
 
+Exports from the updated bookmarklet (tools/vuws_activity_export.js) also
+list every enrolled student, so 'Never visited' works without a class list.
+An uploaded class list still takes priority for that subject.
+
 Class lists and Grade Centres are matched to a subject by which subject's
 students they share the most IDs with, so file names don't matter.
 
@@ -69,6 +73,10 @@ SEQ_BLUE = ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5", "#256abf", "#184f95", "#
 SEGMENT_ICON = {
     "Engaged": "🟢", "Fading": "🟡", "Lapsed": "🟠",
     "Never visited": "🔴", "Not on class list": "⚪",
+}
+CLASS_SOURCE_TEXT = {
+    "class list": "class list",
+    "vUWS enrolment": "vUWS enrolment list in the activity export (no class list uploaded)",
 }
 STAGE_ICON = {
     "Submitted": "🟢", "Opened submission point": "🟡",
@@ -202,6 +210,7 @@ if not activity_files:
 # ------------------------------------------------------------------
 
 events_parts, metas, problems = [], [], []
+export_rosters = []
 for f in activity_files:
     try:
         parsed = parse_activity(f.getvalue(), f.name, SRC_STAMP)
@@ -210,6 +219,8 @@ for f in activity_files:
         continue
     events_parts.append(parsed["events"])
     metas.append(parsed["meta"])
+    if parsed.get("roster") is not None:
+        export_rosters.append(parsed["roster"])
 
 for msg in problems:
     st.error(msg)
@@ -248,6 +259,16 @@ for f in class_files or []:
         )
     if not any(n.startswith(f"Class list `{f.name}`") for n in file_notes):
         st.warning(f"Class list **{f.name}** shares no students with any uploaded subject - skipped.")
+
+# Subjects with no uploaded class list fall back to the enrolment list in the
+# activity export itself (ENROLLED rows), when the export has one.
+roster_source = {subj: "class list" for subj in rosters}
+if export_rosters:
+    enrolled = pd.concat(export_rosters, ignore_index=True)
+    for subj, part in enrolled.groupby("subject_code"):
+        if subj in subjects and subj not in rosters:
+            rosters[subj] = part.drop(columns=["subject_code"]).drop_duplicates("student_code")
+            roster_source[subj] = "vUWS enrolment"
 
 grades: dict[str, dict] = {}
 for f in grade_files or []:
@@ -347,6 +368,7 @@ def compute(subject: str) -> dict:
         "kpis": am.kpis(students, sessions, ev, int(active_days)),
         "course_name": ev_raw["course_name"].iloc[0] if len(ev_raw) else subject,
         "has_roster": roster is not None,
+        "roster_source": roster_source.get(subject),
         "has_grades": g is not None,
     }
 
@@ -367,7 +389,7 @@ first_ts, last_ts = R["ev"]["ts"].min(), R["ev"]["ts"].max()
 st.subheader(R["course_name"])
 st.caption(
     f"As at {as_at:%d %b %Y} · clicks from {first_ts:%d %b} to {last_ts:%d %b %Y} · "
-    f"class: {'class list' if R['has_roster'] else 'students in the activity log (no class list uploaded)'}"
+    f"class: {CLASS_SOURCE_TEXT.get(R['roster_source'], 'students in the activity log (no class list uploaded)')}"
     f"{' · Grade Centre loaded' if R['has_grades'] else ''}"
 )
 
@@ -375,7 +397,9 @@ with st.expander("Files", expanded=False):
     for m in metas:
         st.markdown(
             f"`{m['filename']}` - **{m['subject_code']}**, {m['rows_read']:,} rows, "
-            f"{m['students']} students. Dropped {m['dropped_preview']} staff preview row(s)"
+            f"{m['students']} students"
+            + (f" ({m['enrolled']} enrolled)" if m.get("enrolled") is not None else "")
+            + f". Dropped {m['dropped_preview']} staff preview row(s)"
             + (f", {m['dropped_bad_date']} with unreadable dates" if m["dropped_bad_date"] else "")
             + "."
         )
@@ -405,7 +429,8 @@ with tabs["Overview"]:
     c[1].metric(f"Visited in last {active_days} days",
                 f"{K['active_recent']} ({fmt_pct(K['active_recent'] / n)})" if n else 0)
     c[2].metric("Never visited", K["never_visited"] if R["has_roster"] else "-",
-                help=None if R["has_roster"] else "Needs a class list - the activity log only contains students who clicked.")
+                help=None if R["has_roster"] else "Needs a class list, or an activity export from the updated "
+                                                  "bookmarklet - this file only contains students who clicked.")
     c[3].metric("Median visits per student", f"{K['median_sessions']:.0f}")
     c[4].metric("Median est. time per student", fmt_hours(K["median_hours"]),
                 help="Lower bound - see How it's measured.")
@@ -870,7 +895,8 @@ if "Compare subjects" in tabs:
                 "Median visit (min)": st.column_config.NumberColumn(format="%.1f"),
             },
         )
-        st.caption("Each subject uses its own class list if one was uploaded.")
+        st.caption("Each subject uses its own class list if one was uploaded, otherwise the "
+                   "enrolment list in its activity export (if it has one).")
 
 # ------------------------------------------------------------------
 # Export
@@ -881,7 +907,8 @@ with tabs["Export"]:
     overview = pd.DataFrame([
         ("Subject", R["course_name"]), ("As at", f"{as_at:%d %b %Y}"),
         ("Clicks from", f"{first_ts:%d %b %Y}"), ("Clicks to", f"{last_ts:%d %b %Y}"),
-        ("Class source", "Class list" if R["has_roster"] else "Activity log only"),
+        ("Class source", {"class list": "Class list", "vUWS enrolment": "vUWS enrolment (activity export)"}
+         .get(R["roster_source"], "Activity log only")),
         ("Students", K["enrolled"]),
         (f"Visited in last {active_days} days", K["active_recent"]),
         ("Never visited", K["never_visited"] if R["has_roster"] else "n/a (no class list)"),
