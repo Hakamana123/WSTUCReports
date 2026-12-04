@@ -157,9 +157,9 @@ The Advice Reason starts with a line explaining which case applies.
   Both preps (30cp, rule waiver) are advised only when no block subject goes
   beside them; otherwise one, and *Both preps owed* flags the other for
   Autumn. The *Action detail* says to register the prep now and the rest only
-  once approved. Conditional Enrolment stays at one Summer subject: a Round 2
-  subject that brings the finish forward stands (no prep in Round 3);
-  otherwise the prep is the one subject. A student with two program rows in
+  once approved. Conditional Enrolment stays at one Summer subject, and the
+  prep is advised only when it's the last thing they owe; otherwise the
+  prep waits for Autumn. A student with two program rows in
   the extract is advised on each row and flagged in *Other Enrolment* (the
   other program, start, standing and coach), so the two coaches can compare.
   Each round's workbook has a *Read me* tab. An advice cell with nothing to
@@ -180,11 +180,11 @@ The Advice Reason starts with a line explaining which case applies.
   Subject only). A subject that only runs at another campus still needs a rule
   waiver: the Advice Reason names the campus.
 - **Conditional Enrolment = one Summer subject.** WSU caps Conditional
-  Enrolment at 10CP in Summer, with no rule waiver to go over. The prep counts
-  as the one subject, so the advice gives the prep first, or their best subject
-  if only that brings their finish forward. *Or instead (Conditional
-  Enrolment)* shows the other choice and when they'd finish with it, so the
-  student can swap. These students never need PC approval.
+  Enrolment at 10CP in Summer, with no rule waiver to go over. That one
+  subject is a block subject or elective. The 15CP prep is advised only when
+  it's the last thing they owe (so it finishes them); otherwise it waits for
+  Autumn, and a prep they've registered in Summer is flagged to drop. These
+  students never need PC approval.
 - **Round 1b = one GEDU subject left.** A separate list in the Round 1 view, on
   results alone: nothing they're enrolled in counts as passed, and a student
   enrolled in that subject now isn't listed. *CP completed* is worked out from a

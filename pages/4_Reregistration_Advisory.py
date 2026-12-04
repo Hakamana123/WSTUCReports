@@ -188,7 +188,7 @@ if rm.has_summer_registrations(df):
     st.caption(
         "From the extract's Summer registration columns: a Summer prep counts 15cp and a "
         f"block subject 10cp. Conditional Enrolment allows {rm.CE_SUMMER_SUBJECTS} Summer subject "
-        "(the prep or one other). This shows who is over, not who was approved: compare with "
+        "(a block subject or elective; the prep only when it's the last thing they owe). This shows who is over, not who was approved: compare with "
         "the PC decisions before contacting anyone."
     )
     st.dataframe(flagged, use_container_width=True, hide_index=True)
@@ -434,8 +434,8 @@ if is_summer and not engine_view and summer_round == rm.ROUND_1:
         f"One subject per block, an elective can take a free block, {rm.SUMMER_CAP_CP}cp limit. "
         f"Over {rm.SUMMER_NO_APPROVAL_CP}cp (a prep plus a subject or elective) needs the PC's "
         f"approval: advise the prep and hold the rest, see *{rm.EARLY_APPROVAL_COL}*. "
-        f"Conditional Enrolment gets {rm.CE_SUMMER_SUBJECTS} Summer subject (the prep first), "
-        f"with the other choice in *{rm.EARLY_ALT_COL}*. "
+        f"Conditional Enrolment gets {rm.CE_SUMMER_SUBJECTS} Summer subject: a block subject or "
+        "elective, or the prep only when it's the last thing they owe. "
         "Subjects they're enrolled in now count as passed, and a free SB4 slot as used. "
         "Messaging stays general (the confirmed offerings); this is the *who to contact* list. "
         "Excluded students are on their own tab for the coach, not contacted about Summer."

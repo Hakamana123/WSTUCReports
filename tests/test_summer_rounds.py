@@ -132,3 +132,43 @@ def test_round3_skips_when_round2_advice_stands():
     r2 = _row(_advice([both_needed], rm.ROUND_2), 3)
     assert r2 is not None
     assert _row(_advice([both_needed], rm.ROUND_3), 3) is None
+
+
+# Conditional Enrolment: one 10cp Summer subject, so the 15cp prep only when
+# it's the last thing they owe (Josiah, 2026-12-04)
+CE_PREP_AND_MORE = _student(4, "GEDU0016 Completed", 1, {1: 1, 2: "ENVL1008 Completed",
+                                                         3: 1, 4: "BLDG1020 Completed",
+                                                         5: "BLDG1021 Completed",
+                                                         6: "BLDG1022 Completed"}, 1,
+                            outcome="Conditional Enrolment")
+CE_PREP_ONLY = _student(5, "GEDU0016 Completed", 1, {1: "GEDU1001 Completed", 2: "ENVL1008 Completed",
+                                                     3: "BLDG1019 Completed", 4: "BLDG1020 Completed",
+                                                     5: "BLDG1021 Completed",
+                                                     6: "BLDG1022 Completed"}, 0,
+                        outcome="Conditional Enrolment")
+
+
+def test_ce_no_prep_while_other_subjects_are_owed():
+    for rnd in (rm.ROUND_1, rm.ROUND_3):
+        r = _row(_advice([CE_PREP_AND_MORE], rnd), 4)
+        assert r is None or r[rm.EARLY_PREP_COL] in ("", rm.NO_ADVICE_TEXT), rnd
+
+
+def test_ce_prep_when_it_is_the_last_thing_owed():
+    r = _row(_advice([CE_PREP_ONLY], rm.ROUND_3), 5)
+    assert r is not None
+    assert r[rm.EARLY_PREP_COL].startswith("GEDU0017")
+    assert r[rm.EARLY_GROUP_COL] == rm.EARLY_GROUP_FINISH
+    assert r[rm.EARLY_CP_COL] == 15
+
+
+def test_ce_registered_prep_with_more_owed_is_to_drop():
+    plan = {"prep": [], "SU1": ["GEDU1001"], "SU2": [], "": [], "prep_owed": ["GEDU0017"],
+            "owed": ["GEDU0017", "GEDU1001", "BLDG1019", "+1 elective"], "cp": 10,
+            "not_needed": []}
+    action, detail = rm._summer_action(plan, "7192", "26 SUM", "Conditional Enrolment",
+                                       ["GEDU0017"], {"SU1": [], "SU2": []},
+                                       summer_round=rm.ROUND_3)
+    assert action == rm.ACTION_CHANGE
+    assert "prep GEDU0017 registered - Conditional Enrolment" in detail
+    assert "SU1: register GEDU1001" in detail

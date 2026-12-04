@@ -341,10 +341,10 @@ def _positional_fallback(row: pd.Series, program: str, is_nursing: bool, session
 
 
 CE_CAP_CP = 30  # Conditional Enrolment credit-point cap
-# Conditional Enrolment in Summer: one subject - the prep, or one modular subject
-# or elective, never both. WSU caps it at 10cp in Summer with no rule waiver to
-# go over; the 15cp prep counts as the one subject so they can still clear it
-# (Josiah, 2026-11-03).
+# Conditional Enrolment in Summer: one subject - a modular subject or elective,
+# never two. WSU caps it at 10cp in Summer with no rule waiver to go over. The
+# 15cp prep is allowed only when it's the last thing they owe (Josiah,
+# 2026-12-04; it counted as the one subject from 2026-11-03).
 CE_SUMMER_SUBJECTS = 1
 SUMMER_CAP_CP = 25  # most a student can take across Summer (SU1 + SU2 + prep)
 # Up to this needs no approval (two program subjects). A prep + one subject or
@@ -528,9 +528,8 @@ def _summer_advice(
     ``SUMMER_NO_APPROVAL_CP`` needs the PC's approval: the prep goes ahead and
     the rest is greyed until they reply (:func:`_pc_hold`). A subject that
     only runs at another campus goes in ``plan["other_campus"]``: that needs a
-    rule waiver. Conditional Enrolment gets ``CE_SUMMER_SUBJECTS``: the prep
-    first, unless only their subject brings the finish forward, with the other
-    choice and its finish in ``plan["alt"]``. ``allow_prep`` off (Round 2)
+    rule waiver. Conditional Enrolment gets ``CE_SUMMER_SUBJECTS``: a block
+    subject or elective, or the prep only when it's the last thing they owe. ``allow_prep`` off (Round 2)
     leaves preps out of the picks; what's owed is still in ``plan["prep_owed"]``.
     ``smallest`` off keeps the full picks, as the rounds before 2026-12-04 did
     (Round 3 uses it to work out what Round 2 told the student).
@@ -561,6 +560,16 @@ def _summer_advice(
     prep_avail = [prog_ref[key] for slot, key in (("Prep 1 Status", "prep1"), ("Prep 2 Status", "prep2"))
                   if allow_prep and not is_nursing and prog_ref.get(key)
                   and calc._is_outstanding(row.get(slot))]
+    # Conditional Enrolment: the 15cp prep is over their 10cp Summer limit, so
+    # it's allowed only when it's the last thing they owe (Josiah, 2026-12-04).
+    # Otherwise their one Summer subject is a block subject or elective and the
+    # prep waits for Autumn.
+    if capped and prep_avail and not (
+            len(prep_avail) == 1
+            and not any(subj.get(str(p)) and calc._is_outstanding(row.get(f"Subject {p} Status"))
+                        for p in range(1, 9))
+            and (program in v2.NO_ELECTIVE_PROGRAMS or not calc._elective_count(row))):
+        prep_avail = []
     prep_now, cp = [], 0
     if prep_avail and _CP_PREP <= cp_cap:
         prep_now.append(prep_avail[0])
@@ -742,7 +751,9 @@ def _summer_advice(
     # Round 2: block subjects that only bring the finish forward once Round 3
     # adds the prep (up to SUMMER_WAIVER_CAP_CP) are still advised, with a note
     prep_needed = ""
-    if prep_after and helps and not helps["material"] and prep_owed and not capped             and (register or elec_blocks)             and cp + _CP_PREP <= SUMMER_WAIVER_CAP_CP:
+    if prep_after and helps and not helps["material"] and prep_owed and not capped \
+            and (register or elec_blocks) \
+            and cp + _CP_PREP <= SUMMER_WAIVER_CAP_CP:
         with_prep = _summer_helps(
             fr, program, session, capped, slot_map or {}, offerings or {}, register,
             [prep_owed[0]], len(elec_blocks), left=work - 1, owed_n=owed_n,
@@ -2206,6 +2217,10 @@ def _summer_action(plan: dict, program: str, session: str, outcome: str,
         if code in dropped and summer_round == ROUND_3:
             todo.append(f"prep {code} registered - not needed in Summer, the advice gets the "
                         "same finish without it; drop it (take it next Autumn)")
+        elif code in plan["prep_owed"] and outcome in v2.STANDING_MAX_BLOCKS \
+                and plan["owed"] != [code]:
+            todo.append(f"prep {code} registered - Conditional Enrolment: a prep in Summer only "
+                        "when it's the last thing they owe; drop it (take it next Autumn)")
         elif code in plan["prep_owed"]:
             if summer_round == ROUND_3:
                 todo.append(f"second prep {code} registered - two preps only when no block "
@@ -2306,7 +2321,8 @@ def summer_early_advice(
             was_items = _plan_items(was) if was.get("helps") else []
             if was_items == _plan_items(plan):
                 continue
-            r2_was = ", ".join(c if c.startswith("+") else label(c) for c in was_items)                 or R2_WAS_NOTHING
+            r2_was = (", ".join(c if c.startswith("+") else label(c) for c in was_items)
+                      or R2_WAS_NOTHING)
         program = str(r["PROGRAM_CD"]).split(".")[0]
         campus = "" if pd.isna(r.get("CAMP_CODE")) else str(r.get("CAMP_CODE")).strip()
         _, template = calc.classify(r, program in calc.NURSING_PROGRAMS)
@@ -2811,7 +2827,8 @@ ROUND_2_README = [
                                         "this round advises. The prep on top (Round 3) makes up to "
                                         f"{SUMMER_WAIVER_CAP_CP}cp: up to {SUMMER_CAP_CP}cp is a PC "
                                         f"approval, over {SUMMER_CAP_CP}cp a rule waiver."),
-    ("Conditional Enrolment", f"{CE_SUMMER_SUBJECTS} Summer subject in all, no rule waiver."),
+    ("Conditional Enrolment", f"{CE_SUMMER_SUBJECTS} Summer subject in all (10cp), no rule waiver. "
+                              "A prep only when it's the last thing they owe (Round 3)."),
     ("Paused", "Deferred / Leave of Absence students stay listed with an Enrolment check flag: "
                "confirm they're returning before advising."),
     ("", ""),
@@ -2942,9 +2959,10 @@ ROUND_3_README = [
                     "Either way the prep is registered now and the rest waits."),
     ("Both preps", "Both preps (30cp, a rule waiver) are advised only when no block subject goes "
                    "beside them. Otherwise one prep is advised and the other waits for Autumn."),
-    ("Conditional Enrolment", f"{CE_SUMMER_SUBJECTS} Summer subject in all. A Round 2 subject that "
-                              "brings their finish forward stands, so they aren't listed here; "
-                              "otherwise the prep is the one subject (see Or instead)."),
+    ("Conditional Enrolment", f"{CE_SUMMER_SUBJECTS} Summer subject in all (10cp), no rule waiver. "
+                              "The 15cp prep is advised only when it's the last thing they owe; "
+                              "otherwise their one subject is a block subject or elective (Round 2) "
+                              "and the prep waits for Autumn."),
     ("Paused", "Deferred / Leave of Absence students stay listed with an Enrolment check flag: "
                "confirm they're returning before advising."),
     ("", ""),
@@ -3077,7 +3095,7 @@ COACH_ROUND_2_README = [
                              "rule waiver."),
     (NO_ADVICE_TEXT, "Nothing to register in that block."),
     ("Conditional Enrolment", f"{CE_SUMMER_SUBJECTS} Summer subject only - the advice already "
-                              "allows for it."),
+                              "allows for it. A prep only when it's the last thing they owe."),
 ]
 
 COACH_ROUND_3_README = [
@@ -3106,7 +3124,7 @@ COACH_ROUND_3_README = [
                        "once a rule waiver is approved."),
     (NO_ADVICE_TEXT, "Nothing to register in that block."),
     ("Conditional Enrolment", f"{CE_SUMMER_SUBJECTS} Summer subject only - the advice already "
-                              "allows for it."),
+                              "allows for it. A prep only when it's the last thing they owe."),
 ]
 
 
