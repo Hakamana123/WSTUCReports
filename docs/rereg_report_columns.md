@@ -144,8 +144,15 @@ The Advice Reason starts with a line explaining which case applies.
   student with no SB3/SB4 registration keeps the advice, flagged in
   *Registration check*. *Round 3* (after Spring results): the prep round -
   students who still owe GEDU0016 / GEDU0017 and whom Summer brings forward.
-  The prep is added on top of the Round 2 block subjects (Round 3 doesn't
-  change them), up to 35cp: 21-25cp is a PC approval (*PC approval*, PC files
+  The prep goes beside the Round 2 block subjects the finish still needs,
+  up to 35cp. Every round advises the smallest Summer plan that gets the
+  same finish: a subject that isn't needed is listed in *Not needed in
+  Summer* (take it next Autumn), so where the prep alone brings the finish
+  forward it's advised alone. A student with no prep advised whose advice
+  differs from Round 2's (a subject they don't need, or Summer advice Round 2
+  missed) is on *3b Round 2 change*: what to take in SU1 / SU2, what to leave
+  for Autumn, and *Round 2 advised* (worked out again from the extract - check
+  it against what was sent). One whose Round 2 advice stands isn't on Round 3. Within the 35cp: 21-25cp is a PC approval (*PC approval*, PC files
   by program), over 25cp a rule waiver (*Rule waiver*, not in the PC files).
   Both preps (30cp, rule waiver) are advised only when no block subject goes
   beside them; otherwise one, and *Both preps owed* flags the other for
@@ -160,8 +167,9 @@ The Advice Reason starts with a line explaining which case applies.
   every column; the *split by coach* files keep only the student details
   (ID, names, email, coach, program, campus) and the advice: 2a *SU1 Subject*
   and *SU2 Subject* (plus *Finish needs the prep* when used), 2b nothing more,
-  3a *Prep Subject*, *SU1 Subject*, *SU2 Subject*, *PC approval* and *Rule
-  waiver*, Excluded the *Progression Outcome* - with a short *Read me* for
+  3a *Prep Subject*, *SU1 Subject*, *SU2 Subject*, *Not needed in Summer*,
+  *PC approval* and *Rule waiver*, 3b *SU1 Subject*, *SU2 Subject*, *Not
+  needed in Summer* and *Round 2 advised*, Excluded the *Progression Outcome* - with a short *Read me* for
   those columns.
 - **Summer = 20 credit points without approval.** That's two program subjects.
   A prep plus a subject or elective is 25CP, which needs the PC's approval (no

@@ -340,11 +340,14 @@ if is_summer and not engine_view and summer_round == rm.ROUND_2:
 if is_summer and not engine_view and summer_round == rm.ROUND_3:
     is_excl = shortlist[rm.EARLY_GROUP_COL] == rm.EARLY_GROUP_EXCLUDED
     live = shortlist[~is_excl]
+    tabs = rm.round3_tabs(shortlist)
     needs_pc = rm.summer_pc_approval(shortlist)
     needs_waiver = rm.summer_rule_waiver(shortlist)
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("3a — prep advised", f"{len(live):,}",
+    m1, m1b, m2, m3, m4 = st.columns(5)
+    m1.metric("3a — prep advised", f"{len(tabs[rm.ROUND_3_TABS['3a']]):,}",
               help="Owe GEDU0016 / GEDU0017 on results and Summer brings their finish forward")
+    m1b.metric("3b — Round 2 change", f"{len(tabs[rm.ROUND_3_TABS['3b']]):,}",
+               help="No prep advised, but the advice differs from Round 2's")
     m2.metric("Need PC approval", f"{len(needs_pc):,}",
               help=f"{rm.SUMMER_NO_APPROVAL_CP + 1}-{rm.SUMMER_CAP_CP}cp - in the PC files by program")
     m3.metric("Need a rule waiver", f"{len(needs_waiver):,}",
@@ -354,13 +357,16 @@ if is_summer and not engine_view and summer_round == rm.ROUND_3:
     st.caption(
         "**Round 3 — after Spring results.** The prep round: students who still owe a prep on "
         f"results and whom Summer brings forward. *{rm.EARLY_PREP_COL}* is the subject for template "
-        "3a, **added on top of the Round 2 block subjects** (SU1 / SU2), up to "
-        f"{rm.SUMMER_WAIVER_CAP_CP}cp. {rm.SUMMER_NO_APPROVAL_CP + 1}-{rm.SUMMER_CAP_CP}cp needs the "
-        f"PC's approval (*{rm.EARLY_APPROVAL_COL}*, PC files below); over {rm.SUMMER_CAP_CP}cp needs a "
+        "3a, **beside the Round 2 block subjects the finish still needs** (SU1 / SU2), up to "
+        f"{rm.SUMMER_WAIVER_CAP_CP}cp. The smallest plan that gets the same finish is advised: a "
+        f"Round 2 subject the prep makes unnecessary is in *{rm.EARLY_NOT_NEEDED_COL}*. "
+        f"{rm.SUMMER_NO_APPROVAL_CP + 1}-{rm.SUMMER_CAP_CP}cp needs the PC's approval (*{rm.EARLY_APPROVAL_COL}*, PC files below); over {rm.SUMMER_CAP_CP}cp needs a "
         f"rule waiver (*{rm.EARLY_WAIVER_COL}*). Either way the prep is registered now and the rest "
         "waits. Both preps are advised only when no block subject goes beside them; otherwise "
-        f"*{rm.EARLY_BOTH_PREPS_COL}* flags the one left for Autumn. Students Summer helps with no "
-        "prep owed were advised in Round 2 and aren't listed again."
+        f"*{rm.EARLY_BOTH_PREPS_COL}* flags the one left for Autumn. **3b** lists students with "
+        "no prep advised whose advice differs from Round 2's: what to take in SU1 / SU2, what to "
+        f"leave in *{rm.EARLY_NOT_NEEDED_COL}*, and what Round 2 said in *{rm.R2_WAS_COL}*. "
+        "Students whose Round 2 advice stands aren't listed again."
     )
     if rm.ACTION_COL in shortlist:
         counts = live[rm.ACTION_COL].value_counts()
@@ -386,11 +392,10 @@ if is_summer and not engine_view and summer_round == rm.ROUND_3:
     st.subheader("Demand by subject and campus")
     st.dataframe(rm.summer_demand(shortlist), use_container_width=True, hide_index=True)
 
-    tabs = rm.round3_tabs(shortlist)
     readme = rm.readme_frame(rm.ROUND_3_README)
     d1, d2 = st.columns(2)
     d1.download_button(
-        "Download Round 3 workbook (3a, Excluded, Demand, Read me) (.xlsx)",
+        "Download Round 3 workbook (3a, 3b, Excluded, Demand, Read me) (.xlsx)",
         rm.summer_tabs_workbook(tabs, readme, demand_from=shortlist),
         f"{stem}.xlsx", xlsx, type="primary",
     )

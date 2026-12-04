@@ -495,6 +495,7 @@ def _summer_advice(
     summer_subjects=None, file_row: pd.Series | None = None, slot_map: dict | None = None,
     offerings: dict | None = None, allow_prep: bool = True,
     cp_cap: int = SUMMER_CAP_CP, prep_after: bool = False, ce_keep_subject: bool = False,
+    smallest: bool = True,
 ) -> dict:
     """Summer advice.
 
@@ -531,6 +532,8 @@ def _summer_advice(
     first, unless only their subject brings the finish forward, with the other
     choice and its finish in ``plan["alt"]``. ``allow_prep`` off (Round 2)
     leaves preps out of the picks; what's owed is still in ``plan["prep_owed"]``.
+    ``smallest`` off keeps the full picks, as the rounds before 2026-12-04 did
+    (Round 3 uses it to work out what Round 2 told the student).
     """
     offering = _normalize_summer_offering(summer_subjects)
     assumed = offering is None
@@ -631,38 +634,32 @@ def _summer_advice(
             and cp + _CP_PREP <= cp_cap:
         prep_now.append(prep_avail[1])
         cp += _CP_PREP
-    empty_cols = sorted(i for i in range(3, -1, -1) if not blocks[i])[-len(elec_blocks):] \
-        if elec_blocks else []
-
-    scheduled = set(prep_now) | set(register)
-    # outstanding items with no block shown at all (a lost 1-vs-5 clash, a
-    # second prep) -> next Autumn
-    still: list[str] = []
-    for pos in range(1, 9):
-        code = subj.get(str(pos))
-        if code and calc._is_outstanding(row.get(f"Subject {pos} Status")) \
-                and code not in scheduled and code not in blocks:
-            still.append(code)
     prep_owed = [] if is_nursing else [
         prog_ref[key] for slot, key in (("Prep 1 Status", "prep1"), ("Prep 2 Status", "prep2"))
         if prog_ref.get(key) and calc._is_outstanding(row.get(slot))
     ]
-    still += [code for code in prep_owed if code not in scheduled]
-    elec_left = elec_need - len(elec_blocks)
-    if elec_left:
-        still.append(f"+{elec_left} elective")
-    greyed = [b for b, g in zip(blocks, grey) if g]
-    # split the greyed reference subjects: some run in Summer but couldn't fit
-    # (their block/cap is full), the rest simply aren't offered at their campus
-    deferred_full = [b for b, g, d in zip(blocks, grey, deferred) if g and d]
-    not_offered = [b for b, g, d in zip(blocks, grey, deferred) if g and not d]
-    # not at their campus but running elsewhere: a campus rule waiver, not a PC call
-    other_campus = {
-        c: sorted(offering[c]["campuses"] - {campus}) for c in not_offered
-        if offering and c in offering and offering[c]["campuses"] - {campus}
-    }
-    # what's left after this Summer
-    work = len(greyed) + sum(1 for s in still if not s.startswith("+")) + elec_left
+
+    def tally():
+        """What the current picks leave: ``(still, elec_left, greyed, work)``."""
+        scheduled = set(prep_now) | set(register)
+        # outstanding items with no block shown at all (a lost 1-vs-5 clash, a
+        # second prep) -> next Autumn
+        still: list[str] = []
+        for pos in range(1, 9):
+            code = subj.get(str(pos))
+            if code and calc._is_outstanding(row.get(f"Subject {pos} Status")) \
+                    and code not in scheduled and code not in blocks:
+                still.append(code)
+        still += [code for code in prep_owed if code not in scheduled]
+        elec_left = elec_need - len(elec_blocks)
+        if elec_left:
+            still.append(f"+{elec_left} elective")
+        greyed = [b for b, g in zip(blocks, grey) if g]
+        # what's left after this Summer
+        work = len(greyed) + sum(1 for s in still if not s.startswith("+")) + elec_left
+        return still, elec_left, greyed, work
+
+    still, elec_left, greyed, work = tally()
     core_owed = [
         subj[str(pos)] for pos in range(1, 9)
         if subj.get(str(pos)) and calc._is_outstanding(row.get(f"Subject {pos} Status"))
@@ -677,19 +674,98 @@ def _summer_advice(
         fr, program, session, capped, slot_map or {}, offerings or {}, register, prep_now,
         len(elec_blocks), left=work, owed_n=owed_n,
     ) if summer_items else None
+    # The smallest plan that gets the earliest finish: the picks above fill
+    # every Summer block they can, so try each smaller plan and drop what
+    # doesn't move the finish (Josiah, 2026-12-04: a prep that alone brings the
+    # finish forward is advised alone, not on top of the Round 2 block
+    # subjects). A smaller plan can even finish earlier than the full one, or
+    # help where the full one doesn't, so every smaller plan is tried. Among
+    # plans with the earliest finish: fewest items, then one with the prep
+    # (the prep round), then the fewest CP, then the earliest picks.
+    not_needed: list[str] = []
+
+    def item_cp(it) -> int:
+        return _CP_PREP if it[0] == "prep" else _CP_MODULAR
+
+    def shrink(extra: list[str]) -> bool:
+        """Swap the picks for the smallest plan with the earliest finish, with
+        ``extra`` (a Round 3 prep, in Round 2) always counted. True if a
+        smaller plan was taken."""
+        nonlocal helps, cp, still, elec_left, greyed, work
+        items = ([("prep", p) for p in prep_now]
+                 + [("block", bi) for bi in range(4) if blocks[bi] and not grey[bi]]
+                 + [("elec", blk) for blk in elec_blocks])
+        found = []
+        for k in range(1, len(items)):
+            for combo in sorted(itertools.combinations(items, k),
+                                key=lambda c: (not any(t == "prep" for t, _ in c),
+                                               sum(map(item_cp, c)))):
+                h = _summer_helps(
+                    fr, program, session, capped, slot_map or {}, offerings or {},
+                    [blocks[v] for t, v in combo if t == "block"],
+                    [*(v for t, v in combo if t == "prep"), *extra],
+                    sum(1 for t, _ in combo if t == "elec"),
+                    left=owed_n - k - len(extra), owed_n=owed_n, o_without=helps["o_without"],
+                )
+                if h["material"]:
+                    found.append((_term_ord(h["with"]), combo, h))
+        if not found:
+            return False
+        best = min(o for o, _, _ in found)
+        if helps["material"] and _term_ord(helps["with"]) < best:
+            return False  # only the full plan gets the earliest finish
+        _, combo, helps = next(f for f in found if f[0] == best)  # first = smallest, preferred
+        for kind, v in items:
+            if (kind, v) in combo:
+                continue
+            if kind == "prep":
+                prep_now.remove(v)
+                not_needed.append(v)
+                cp -= _CP_PREP
+            elif kind == "block":
+                register.remove(blocks[v])
+                not_needed.append(blocks[v])
+                grey[v] = deferred[v] = True
+                cp -= _CP_MODULAR
+            else:
+                elec_blocks.remove(v)
+                cp -= _CP_MODULAR
+        n_drop_elec = sum(1 for t, _ in items if t == "elec") - len(elec_blocks)
+        if n_drop_elec:
+            not_needed.append(f"+{n_drop_elec} elective")
+        still, elec_left, greyed, work = tally()
+        work -= len(extra)
+        return True
+
+    if smallest and helps and work:
+        shrink([])
     # Round 2: block subjects that only bring the finish forward once Round 3
     # adds the prep (up to SUMMER_WAIVER_CAP_CP) are still advised, with a note
     prep_needed = ""
-    if prep_after and helps and not helps["material"] and prep_owed and not capped \
-            and (register or elec_blocks) \
-            and cp + _CP_PREP <= SUMMER_WAIVER_CAP_CP:
+    if prep_after and helps and not helps["material"] and prep_owed and not capped             and (register or elec_blocks)             and cp + _CP_PREP <= SUMMER_WAIVER_CAP_CP:
         with_prep = _summer_helps(
             fr, program, session, capped, slot_map or {}, offerings or {}, register,
             [prep_owed[0]], len(elec_blocks), left=work - 1, owed_n=owed_n,
+            o_without=helps["o_without"],
         )
         if with_prep["material"]:
             helps, prep_needed, work = with_prep, prep_owed[0], work - 1
-    plan = {"helps": bool(helps and helps["material"]),
+            if smallest and work:
+                shrink([prep_needed])
+
+    empty_cols = sorted(i for i in range(3, -1, -1) if not blocks[i])[-len(elec_blocks):] \
+        if elec_blocks else []
+    # split the greyed reference subjects: some run in Summer but couldn't fit
+    # (their block/cap is full), the rest simply aren't offered at their campus;
+    # the ones dropped as not needed are said separately
+    deferred_full = [b for b, g, d in zip(blocks, grey, deferred) if g and d and b not in not_needed]
+    not_offered = [b for b, g, d in zip(blocks, grey, deferred) if g and not d]
+    # not at their campus but running elsewhere: a campus rule waiver, not a PC call
+    other_campus = {
+        c: sorted(offering[c]["campuses"] - {campus}) for c in not_offered
+        if offering and c in offering and offering[c]["campuses"] - {campus}
+    }
+    plan = {"helps": bool(helps and helps["material"]), "not_needed": not_needed,
             "finishes": work == 0, "prep_needed": prep_needed,
             "without": helps["without"] if helps else "", "with": helps["with"] if helps else "",
             "SU1": [], "SU2": [], "": [], "prep": list(prep_now), "prep_owed": list(prep_owed),
@@ -704,7 +780,8 @@ def _summer_advice(
     if capped and prep_now:
         if allow_prep and (ce_keep_subject or not plan["helps"]):
             swapped = _summer_advice(out, row, program, is_nursing, session, outcome, summer_subjects,
-                                     file_row, slot_map, offerings, allow_prep=False, cp_cap=cp_cap)
+                                     file_row, slot_map, offerings, allow_prep=False, cp_cap=cp_cap,
+                                     smallest=smallest)
             if swapped["_summer"]["helps"]:
                 prep_txt = " and ".join(prep_now)
                 swapped["_summer"]["alt"] = (
@@ -788,6 +865,9 @@ def _summer_advice(
         bits.append(("Conditional Enrolment: one Summer subject only - take later: " if capped
                      else "Runs in Summer but only one subject per block fits - take later: ")
                     + ", ".join(deferred_full))
+    if not_needed:
+        bits.append("Not needed in Summer - the rest of the plan gets the same finish; "
+                    "take next Autumn: " + ", ".join(not_needed))
     if not_offered:
         bits.append("Grey = not offered in Summer at their campus - take next Autumn: "
                     + ", ".join(not_offered))
@@ -945,6 +1025,7 @@ def _note_sb4(out: dict, sb4: str, spring: str) -> None:
 def _summer_helps(
     file_row: pd.Series, program: str, session: str, capped: bool, slot_map: dict,
     offerings: dict, codes, preps, electives: int, left: int, owed_n: int,
+    o_without: int | None = None,
 ) -> dict:
     """Does taking ``codes`` / ``preps`` / ``electives`` this Summer bring the
     student's transition forward? ``left`` is what they'd still owe after it.
@@ -953,13 +1034,17 @@ def _summer_helps(
     with the Summer picks passed and compares completions. Where the engine
     gives no usable completion, falls back to a rough count: ``owed_n`` /
     ``left`` subjects at 4 a semester (3 for Conditional Enrolment). Returns
-    ``{"material", "without", "with"}`` with real session labels.
+    ``{"material", "without", "with"}`` with real session labels, plus
+    ``o_without`` - pass it back in to skip re-running the engine without
+    Summer when testing several plans for one student.
     """
     def engine(r) -> int | None:
         return _term_ord(advise_student_merged(r, slot_map, offerings, _STAND_IN_AUTUMN)[COMPLETION_COL])
 
     floor = _term_ord(_STAND_IN_AUTUMN)
-    o_without = engine(file_row)
+    if o_without is None:
+        o_without = engine(file_row)
+    raw_without = o_without  # the engine's own answer, before any fallback
     o_with = engine(_mark_passed(file_row, program, slot_map, codes, preps, electives)) if left else None
     if o_without is None or o_without < floor or (left and (o_with is None or o_with < floor)):
         load = 3 if capped else 4
@@ -972,6 +1057,7 @@ def _summer_helps(
         "material": left == 0 or o_with < o_without,
         "without": _ord_label(o_without + shift),
         "with": _ord_label(o_with + shift) if left else rs.advance(session, 0),
+        "o_without": raw_without,
     }
 
 
@@ -1001,6 +1087,7 @@ ROUND_LABELS = {
 def advise_student_merged(
     row: pd.Series, slot_map: dict, offerings: dict, session: str,
     summer_subjects: set[str] | None = None, summer_round: str = "",
+    smallest: bool = True,
 ) -> dict:
     program = str(row["PROGRAM_CD"]).split(".")[0]
     outcome = str(row.get("Progression Outcome", "") or "").strip()
@@ -1046,7 +1133,7 @@ def advise_student_merged(
                              allow_prep=summer_round != ROUND_2,
                              cp_cap=SUMMER_WAIVER_CAP_CP if summer_round == ROUND_3 else SUMMER_CAP_CP,
                              prep_after=summer_round == ROUND_2,
-                             ce_keep_subject=summer_round == ROUND_3)
+                             ce_keep_subject=summer_round == ROUND_3, smallest=smallest)
         if sb4:
             _note_sb4(out, sb4, f"{tgt[0] % 100:02d} SPR")
         plan = out["_summer"]
@@ -1912,11 +1999,19 @@ COME_BACK_WHY_COL = "Why Autumn"
 COME_BACK_PROJECTED = ("Round 1 advice no longer holds - Summer would have brought their finish "
                        "forward had they passed SB3/SB4; they failed instead")
 COME_BACK_NEEDS_AUTUMN = "Needs Autumn to progress - Summer doesn't bring their finish forward"
-# Round 3: the prep advice, after Spring results. The prep goes on top of
-# the Round 2 block subjects, up to SUMMER_WAIVER_CAP_CP (Josiah, 2026-11-20);
-# over 25cp is a rule waiver. Both preps are advised only when no block
+# Round 3: the prep advice, after Spring results. The prep goes beside the
+# Round 2 block subjects it still needs, up to SUMMER_WAIVER_CAP_CP (Josiah,
+# 2026-11-20); over 25cp is a rule waiver. A block subject the finish no longer
+# needs once the prep is in is dropped (EARLY_NOT_NEEDED_COL, 2026-12-04). Both preps are advised only when no block
 # subject goes beside them; otherwise one, and the other is flagged.
 EARLY_BOTH_PREPS_COL = "Both preps owed"
+# Every round: what the Summer picks could have included but the finish doesn't
+# need - the smallest plan that gets the same finish is advised.
+EARLY_NOT_NEEDED_COL = "Not needed in Summer"
+# Round 3, 3b: what Round 2 advised (worked out again from this extract with
+# the Round 2 rules of the time), beside the changed advice
+R2_WAS_COL = "Round 2 advised"
+R2_WAS_NOTHING = "No Summer advice"
 BOTH_PREPS_NOTE = ("Owes GEDU0016 and GEDU0017 - one advised beside the block subjects; "
                    "the other waits for Autumn")
 # Round 2: block subjects whose early finish relies on the prep Round 3 adds
@@ -1925,7 +2020,10 @@ EARLY_PREP_DEPENDS_COL = "Finish needs the prep"
 EARLY_WAIVER_COL = "Rule waiver"
 # Workbook tab names, by round
 ROUND_2_TABS = {"2a": "2a Study in Summer", "2b": "2b Come back in Autumn"}
-ROUND_3_TABS = {"3a": "3a Prep in Summer"}
+# 3b: no prep advised, but the advice differs from what Round 2 said - a
+# subject the finish doesn't need, or Summer advice Round 2 missed (Josiah,
+# 2026-12-04)
+ROUND_3_TABS = {"3a": "3a Prep in Summer", "3b": "3b Round 2 change"}
 README_TAB = "Read me"
 
 
@@ -2058,7 +2156,10 @@ def _summer_action(plan: dict, program: str, session: str, outcome: str,
     # over the no-approval limit: everything but the first prep waits for the
     # PC (up to 25cp) or a rule waiver (above)
     held = set(_pc_hold(plan))
-    approved = "the rule waiver is approved" if _needs_waiver(plan) else "the PC approves"
+    # left out of the advice because the rest gets the same finish
+    dropped = set(plan.get("not_needed", ()))
+    dropped_elective = any(x.endswith("elective") for x in dropped)
+    approved ="the rule waiver is approved" if _needs_waiver(plan) else "the PC approves"
 
     def want(item: str, blk: str = "", what: str = "") -> None:
         where = f"{blk}: " if blk else ""
@@ -2083,9 +2184,13 @@ def _summer_action(plan: dict, program: str, session: str, outcome: str,
             else:
                 want(item, blk)
         for extra in reg[blk]:
-            todo.append(f"{blk}: drop {extra} - over the {limit}cp limit with the prep"
-                        if over_with_prep
-                        else f"{blk}: registered {extra} - not advised, check")
+            if extra in dropped or (extra not in own and dropped_elective):
+                todo.append(f"{blk}: drop {extra} - not needed, the advice gets the same finish "
+                            "without it")
+            else:
+                todo.append(f"{blk}: drop {extra} - over the {limit}cp limit with the prep"
+                            if over_with_prep
+                            else f"{blk}: registered {extra} - not advised, check")
     reg_p = list(reg_prep)
     for code in plan["prep"]:
         if code in reg_p:
@@ -2098,7 +2203,10 @@ def _summer_action(plan: dict, program: str, session: str, outcome: str,
         else:
             want(code, what="prep ")
     for code in reg_p:
-        if code in plan["prep_owed"]:
+        if code in dropped and summer_round == ROUND_3:
+            todo.append(f"prep {code} registered - not needed in Summer, the advice gets the "
+                        "same finish without it; drop it (take it next Autumn)")
+        elif code in plan["prep_owed"]:
             if summer_round == ROUND_3:
                 todo.append(f"second prep {code} registered - two preps only when no block "
                             "subject is advised; drop it")
@@ -2125,6 +2233,12 @@ def _summer_action(plan: dict, program: str, session: str, outcome: str,
     if not reg_prep and not n_block:
         return ACTION_REGISTER, detail
     return (ACTION_CHANGE if todo else ACTION_OK), detail
+
+
+def _plan_items(plan: dict) -> list[str]:
+    """A Summer plan's block subjects / electives, SU1 then SU2 then any block
+    - what Round 2 advises."""
+    return [f"{c} ({b})" if b else c for b in (*EARLY_CATCHUP_COLS, "") for c in plan.get(b, [])]
 
 
 def summer_early_advice(
@@ -2179,8 +2293,20 @@ def summer_early_advice(
                                      summer_round).get("_summer")
         if not plan or not plan["helps"]:
             continue
+        r2_was = ""
         if summer_round == ROUND_3 and not plan["prep"]:
-            continue  # Round 3 is the prep round: no prep advised, nothing to send
+            # Round 3 is the prep round: with no prep advised there's only
+            # something to send if the advice differs from what Round 2 said
+            # (worked out again with the Round 2 rules of the time: every
+            # block filled) - a subject no longer needed, or newly advised
+            if excluded:
+                continue
+            was = advise_student_merged(rr, slot_map, offerings, session, offering, ROUND_2,
+                                        smallest=False).get("_summer") or {}
+            was_items = _plan_items(was) if was.get("helps") else []
+            if was_items == _plan_items(plan):
+                continue
+            r2_was = ", ".join(c if c.startswith("+") else label(c) for c in was_items)                 or R2_WAS_NOTHING
         program = str(r["PROGRAM_CD"]).split(".")[0]
         campus = "" if pd.isna(r.get("CAMP_CODE")) else str(r.get("CAMP_CODE")).strip()
         _, template = calc.classify(r, program in calc.NURSING_PROGRAMS)
@@ -2214,6 +2340,9 @@ def summer_early_advice(
             EARLY_PREP_LATER_COL: ", ".join(label(c) for c in plan["prep_owed"]),
             EARLY_BOTH_PREPS_COL: (BOTH_PREPS_NOTE if len(plan["prep_owed"]) == 2
                                    and len(plan["prep"]) < 2 else ""),
+            R2_WAS_COL: r2_was,
+            EARLY_NOT_NEEDED_COL: ", ".join(
+                c if c.startswith("+") else label(c) for c in plan.get("not_needed", [])),
             EARLY_PREP_DEPENDS_COL: (
                 f"Finish depends on adding {label(plan['prep_needed'])} in Round 3 (after Spring "
                 f"results) - {plan['cp'] + _CP_PREP}cp, "
@@ -2242,7 +2371,7 @@ def summer_early_advice(
             "INSTITUTION_EMAIL_ADDRESS", COACH_COL, "PROGRAM_CD", "CAMP_CODE",
             "COMMENCEMENT_PERIOD", EARLY_OUTCOME_COL, EARLY_GROUP_COL, EARLY_PAUSED_COL,
             EARLY_REG_CHECK_COL, OTHER_ENROL_COL, *EARLY_CATCHUP_COLS.values(), EARLY_CATCHUP_NOBLOCK_COL,
-            EARLY_PREP_COL, EARLY_PREP_LATER_COL, EARLY_PREP_DEPENDS_COL, EARLY_BOTH_PREPS_COL,
+            EARLY_NOT_NEEDED_COL, R2_WAS_COL, EARLY_PREP_COL, EARLY_PREP_LATER_COL, EARLY_PREP_DEPENDS_COL, EARLY_BOTH_PREPS_COL,
             *reg_cols, EARLY_CP_COL, EARLY_APPROVAL_COL, EARLY_WAIVER_COL, EARLY_ALT_COL,
             EARLY_OTHER_CAMPUS_COL, EARLY_WITHOUT_COL, EARLY_WITH_COL, EARLY_OUTSTANDING_COL]
     out = pd.DataFrame(rows, columns=cols)
@@ -2255,9 +2384,10 @@ def summer_early_advice(
         # the prep is the advice, on top of the block subjects
         out = out.drop(columns=[EARLY_PREP_LATER_COL, EARLY_PREP_DEPENDS_COL]
                        + ([] if with_regs else reg_cols))
-        order = [c for c in out.columns if c not in (EARLY_PREP_COL, *EARLY_CATCHUP_COLS.values())]
+        moved = (EARLY_PREP_COL, *EARLY_CATCHUP_COLS.values(), EARLY_NOT_NEEDED_COL, R2_WAS_COL)
+        order = [c for c in out.columns if c not in moved]
         at = order.index(EARLY_REG_CHECK_COL) + 1
-        out = out[order[:at] + [EARLY_PREP_COL, *EARLY_CATCHUP_COLS.values()] + order[at:]]
+        out = out[order[:at] + list(moved) + order[at:]]
     else:
         out = out.drop(columns=[EARLY_PREP_LATER_COL, EARLY_PREP_DEPENDS_COL, EARLY_BOTH_PREPS_COL,
                                 EARLY_WAIVER_COL, *reg_cols])
@@ -2265,7 +2395,7 @@ def summer_early_advice(
     if as_at:
         out.insert(0, EARLY_AS_AT_COL, as_at)
     for optional in (EARLY_CATCHUP_NOBLOCK_COL, EARLY_ALT_COL, EARLY_OTHER_CAMPUS_COL,
-                     EARLY_BOTH_PREPS_COL, OTHER_ENROL_COL, EARLY_PREP_DEPENDS_COL, EARLY_WAIVER_COL):
+                     EARLY_NOT_NEEDED_COL, R2_WAS_COL, EARLY_BOTH_PREPS_COL, OTHER_ENROL_COL, EARLY_PREP_DEPENDS_COL, EARLY_WAIVER_COL):
         if optional in out and not out[optional].astype(bool).any():
             out = out.drop(columns=optional)
     for col in (EARLY_SU1_RECONFIRM_COL, *EARLY_CATCHUP_COLS.values(), EARLY_SU2_LATER_COL,
@@ -2699,6 +2829,8 @@ ROUND_2_README = [
                               "reconfirmed here). '+1 elective' = any elective in that block."),
     (EARLY_CATCHUP_COLS["SU2"], "The Summer Block 2 subject to register."),
     (EARLY_CATCHUP_NOBLOCK_COL, "A subject the offering list names no block for."),
+    (EARLY_NOT_NEEDED_COL, "Runs in Summer, but the advised subjects already get the same finish "
+                           "without it - take it next Autumn. Only the smallest plan is advised."),
     (EARLY_PREP_LATER_COL, "GEDU0016 / GEDU0017 still owed on results. Not advised this round - "
                            "the template says prep advice follows Spring results."),
     (EARLY_PREP_DEPENDS_COL, "The block subjects only bring the finish forward with this prep added "
@@ -2787,11 +2919,23 @@ ROUND_3_README = [
     ("Round 3", "After Spring semester (prep) results. The prep round: students who still owe "
                 "GEDU0016 / GEDU0017 on results and whom Summer brings forward. Advice is worked "
                 "out from results alone; what they've registered in Summer is shown beside it."),
-    ("Who is on 3a", "A prep is advised. Students Summer helps with no prep owed were advised in "
-                     "Round 2 and aren't listed again. Students owing a prep whom Summer doesn't "
-                     "bring forward aren't listed: nothing to send."),
-    ("Prep on top", "The prep is added on top of the Round 2 block subjects - Round 3 doesn't "
-                    f"change them. Up to {SUMMER_WAIVER_CAP_CP}cp in all (prep 15 + two block "
+    ("Who is on 3a", "A prep is advised. Students owing a prep whom Summer doesn't bring forward "
+                     "aren't listed: nothing to send."),
+    ("Who is on 3b", "No prep advised - none owed, or the finish doesn't need it - but the "
+                     "advice differs from Round 2's: a subject (or elective) the finish doesn't "
+                     "need, or Summer advice Round 2 missed. SU1 / SU2 show what to take; "
+                     f"'{EARLY_NOT_NEEDED_COL}' what not to take in Summer; '{R2_WAS_COL}' what "
+                     "Round 2 said. Students whose Round 2 advice stands aren't listed."),
+    (R2_WAS_COL, "3b only: the Round 2 advice for this student, worked out again from this "
+                 "extract with the Round 2 rules (every Summer block filled). Check it against "
+                 "what was sent - results may have changed since. 'No Summer advice' = Round 2 "
+                 "had nothing for them."),
+    ("Prep on top", "The prep goes beside the Round 2 block subjects it still needs. The smallest "
+                    "plan that gets the same finish is advised: where the prep alone (or the prep "
+                    "and one subject) is enough, the other Round 2 subjects are dropped - see "
+                    f"'{EARLY_NOT_NEEDED_COL}'. Where the Round 2 subjects get the finish without "
+                    "the prep, it waits for Autumn (3b if a Round 2 subject is also dropped). "
+                    f"Up to {SUMMER_WAIVER_CAP_CP}cp in all (prep 15 + two block "
                     f"subjects 20). Up to {SUMMER_NO_APPROVAL_CP}cp needs no approval; "
                     f"{SUMMER_NO_APPROVAL_CP + 1}-{SUMMER_CAP_CP}cp is a PC approval (PC files by "
                     f"program); over {SUMMER_CAP_CP}cp is a rule waiver (not in the PC files). "
@@ -2814,16 +2958,19 @@ ROUND_3_README = [
                       "standing and coach. Each row is advised on its own program: compare the two "
                       "(a program change, or Conditional Enrolment on the other row) before sending."),
     (EARLY_PREP_COL, "The prep(s) to register in the Summer session (template 3a's SUM Subject)."),
-    (EARLY_CATCHUP_COLS["SU1"], "The Summer Block 1 subject beside the prep (as Round 2), if any."),
-    (EARLY_CATCHUP_COLS["SU2"], "The Summer Block 2 subject beside the prep (as Round 2), if any."),
+    (EARLY_CATCHUP_COLS["SU1"], "The Summer Block 1 subject beside the prep, if the finish needs one."),
+    (EARLY_CATCHUP_COLS["SU2"], "The Summer Block 2 subject beside the prep, if the finish needs one."),
     (EARLY_CATCHUP_NOBLOCK_COL, "A subject the offering list names no block for."),
+    (EARLY_NOT_NEEDED_COL, "Round 2 subjects (or a prep) the advice no longer needs: the rest gets "
+                           "the same finish. Tell the student not to take them in Summer - next "
+                           "Autumn instead. If registered, the Action detail says to drop them."),
     (EARLY_BOTH_PREPS_COL, "Both preps owed, one advised beside block subjects - the other waits."),
     (R2_REG_COLS["prep"], "Prep registered in the Summer session, from the extract."),
     (R2_REG_COLS["SU1"], "Registered in Summer Block 1, from the extract."),
     (R2_REG_COLS["SU2"], "Registered in Summer Block 2, from the extract."),
     (ACTION_COL, f"{ACTION_REGISTER}: nothing registered yet. {ACTION_OK}: registered as advised. "
                  f"{ACTION_CHANGE}: differs - see detail (register the prep, drop a block subject "
-                 "the prep displaces, or a query)."),
+                 "the prep displaces or makes unnecessary, or a query)."),
     (ACTION_DETAIL_COL, "Each item to register, drop or query, and the approval note."),
     (EARLY_CP_COL, "Credit points the advice adds up to (prep 15cp, block subject 10cp)."),
     (EARLY_APPROVAL_COL, f"Set when the plan is {SUMMER_NO_APPROVAL_CP + 1}-{SUMMER_CAP_CP}cp: "
@@ -2841,9 +2988,13 @@ ROUND_3_README = [
 
 
 def round3_tabs(shortlist: pd.DataFrame) -> dict[str, pd.DataFrame]:
-    """The Round 3 workbook's tabs: 3a (not Excluded), Excluded."""
+    """The Round 3 workbook's tabs: 3a (a prep advised), 3b (no prep, a Round 2
+    subject no longer needed), Excluded."""
     is_excl = shortlist[EARLY_GROUP_COL] == EARLY_GROUP_EXCLUDED
-    return {ROUND_3_TABS["3a"]: shortlist[~is_excl], "Excluded": shortlist[is_excl]}
+    has_prep = ~shortlist[EARLY_PREP_COL].isin(["", NO_ADVICE_TEXT])
+    return {ROUND_3_TABS["3a"]: shortlist[~is_excl & has_prep],
+            ROUND_3_TABS["3b"]: shortlist[~is_excl & ~has_prep],
+            "Excluded": shortlist[is_excl]}
 
 
 # ---------------------------------------------------------------------------
@@ -2873,13 +3024,20 @@ COACH_ADVICE_COLS = {
                              (EARLY_CATCHUP_COLS["SU1"], COACH_SU1_COL),
                              (EARLY_CATCHUP_COLS["SU2"], COACH_SU2_COL),
                              (EARLY_CATCHUP_NOBLOCK_COL, COACH_ANY_BLOCK_COL),
+                             (EARLY_NOT_NEEDED_COL, EARLY_NOT_NEEDED_COL),
                              (EARLY_APPROVAL_COL, EARLY_APPROVAL_COL),
                              (EARLY_WAIVER_COL, EARLY_WAIVER_COL)],
+        ROUND_3_TABS["3b"]: [(EARLY_CATCHUP_COLS["SU1"], COACH_SU1_COL),
+                             (EARLY_CATCHUP_COLS["SU2"], COACH_SU2_COL),
+                             (EARLY_CATCHUP_NOBLOCK_COL, COACH_ANY_BLOCK_COL),
+                             (EARLY_NOT_NEEDED_COL, EARLY_NOT_NEEDED_COL),
+                             (R2_WAS_COL, R2_WAS_COL)],
         "Excluded": [(EARLY_OUTCOME_COL, EARLY_OUTCOME_COL)],
     },
 }
 # shown in a coach file only when some student on the tab has something in it
-_COACH_OPTIONAL = (COACH_ANY_BLOCK_COL, EARLY_APPROVAL_COL, EARLY_WAIVER_COL, EARLY_PREP_DEPENDS_COL)
+_COACH_OPTIONAL = (COACH_ANY_BLOCK_COL, EARLY_APPROVAL_COL, EARLY_WAIVER_COL, EARLY_PREP_DEPENDS_COL,
+                   EARLY_NOT_NEEDED_COL)
 
 
 def coach_tabs(tabs: dict[str, pd.DataFrame], summer_round: str) -> dict[str, pd.DataFrame]:
@@ -2925,15 +3083,23 @@ COACH_ROUND_2_README = [
 COACH_ROUND_3_README = [
     ("Round 3", "After Spring semester (prep) results. Students who still owe a prep and whom "
                 "Summer brings forward. The advice is worked out from results."),
-    (ROUND_3_TABS["3a"], "A prep is advised, on top of the Round 2 block subjects (up to "
-                         f"{SUMMER_WAIVER_CAP_CP}cp). Both preps only when no block subject is advised."),
+    (ROUND_3_TABS["3a"], "A prep is advised, beside the Round 2 block subjects the finish still "
+                         f"needs (up to {SUMMER_WAIVER_CAP_CP}cp). Both preps only when no block "
+                         "subject is advised."),
+    (ROUND_3_TABS["3b"], "No prep this Summer, but the advice has changed since Round 2: SU1 / "
+                         "SU2 is what to take now, Not needed in Summer what to leave for next "
+                         "Autumn (drop it if registered), Round 2 advised what they were told."),
+    (R2_WAS_COL, "3b only: the Round 2 advice, worked out again from this extract - check it "
+                 "against what was sent. 'No Summer advice' = Round 2 had nothing for them."),
     ("Excluded", "Listed for reference only - not contacted. Progression Outcome says why."),
     ("", ""),
     (COACH_PREP_COL, "The prep(s) to register in the Summer session."),
-    (COACH_SU1_COL, "The Summer Block 1 subject beside the prep (as Round 2), if any. "
+    (COACH_SU1_COL, "The Summer Block 1 subject beside the prep, if the finish needs one. "
                     "'+1 elective' = any elective in that block."),
-    (COACH_SU2_COL, "The Summer Block 2 subject beside the prep (as Round 2), if any."),
+    (COACH_SU2_COL, "The Summer Block 2 subject beside the prep, if the finish needs one."),
     (COACH_ANY_BLOCK_COL, "Only shown if used: a subject to take in either Summer block."),
+    (EARLY_NOT_NEEDED_COL, "Only shown if used: advised in Round 2 (or a prep) but not needed - "
+                           "the rest gets the same finish. Not in Summer; next Autumn."),
     (EARLY_APPROVAL_COL, f"{SUMMER_NO_APPROVAL_CP + 1}-{SUMMER_CAP_CP}cp: register the prep now, "
                          "and the rest only once the PC approves."),
     (EARLY_WAIVER_COL, f"Over {SUMMER_CAP_CP}cp: register the first prep now, and the rest only "
