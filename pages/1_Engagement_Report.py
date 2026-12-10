@@ -25,6 +25,7 @@ from openpyxl.utils import get_column_letter
 
 from student_tracker import activity_engagement as ae
 from student_tracker.parsers import activity_log as p_activity
+from student_tracker.parsers import gc_layout
 
 
 def dfmt(d, fmt):
@@ -43,7 +44,7 @@ def _fresh(module):
     return module
 
 
-ae, p_activity = _fresh(ae), _fresh(p_activity)
+ae, p_activity, gc_layout = _fresh(ae), _fresh(p_activity), _fresh(gc_layout)
 
 # ===========================================================================
 # CONSTANTS
@@ -364,55 +365,10 @@ def load_grade_centre(file_bytes):
             avail_col = i
             break
 
-    def short_name(h):
-        return h.split('[')[0].strip() if '[' in h else h.strip()
-
-    import re as _re
-
-    primary_cols = []
-    resubmit_cols = []
-    for i, h in enumerate(headers):
-        sn = short_name(h).lower()
-        if not sn.startswith('assessment'):
-            continue
-        if 'resubmit' in sn or 'resubmission' in sn:
-            resubmit_cols.append((i, short_name(h)))
-        else:
-            primary_cols.append((i, short_name(h)))
-
-    collated_nums = set()
-    for _, name in primary_cols:
-        if 'collated' in name.lower() or 'total' in name.lower().split('assessment')[-1]:
-            m = _re.search(r'Assessment\s+(\d+)', name, _re.IGNORECASE)
-            if m:
-                collated_nums.add(m.group(1))
-
-    selected = []
-    seen_nums = set()
-    for i, name in primary_cols:
-        m = _re.search(r'Assessment\s+(\d+)', name, _re.IGNORECASE)
-        if not m: continue
-        num = m.group(1)
-        is_collated = ('collated' in name.lower() or 'total' in name.lower().split('assessment')[-1].split(':')[0])
-        if num in collated_nums:
-            if is_collated and num not in seen_nums:
-                selected.append((i, name, num)); seen_nums.add(num)
-        else:
-            if num not in seen_nums:
-                selected.append((i, name, num)); seen_nums.add(num)
-    selected.sort(key=lambda x: int(x[2]))
-
-    resub_map = {}
-    for i, name in resubmit_cols:
-        m = _re.search(r'Assessment\s+(\d+)', name, _re.IGNORECASE)
-        if m:
-            num = m.group(1)
-            if num in seen_nums:
-                resub_map[num] = i
-
-    gc_labels = [f'AS{num}' for _, _, num in selected]
-    gc_col_indices = [i for i, _, _ in selected]
-    gc_nums = [num for _, _, num in selected]
+    # Which columns hold each assessment's submission: see
+    # student_tracker/parsers/gc_layout.py (shared with the Student Tracker).
+    plan = gc_layout.plan(headers)
+    gc_labels = [f'AS{a.num}' for a in plan]
 
     gc_data = {}
     for row in rows:
@@ -424,16 +380,9 @@ def load_grade_centre(file_bytes):
         if 'PreviewUser' in (row[0] if row else ''): continue
 
         student_gc = {}
-        for label, col_idx, num in zip(gc_labels, gc_col_indices, gc_nums):
-            original_raw = row[col_idx].strip().strip('"') if col_idx < len(row) else ''
-            resub_idx = resub_map.get(num)
-            resubmit_raw = ''
-            if resub_idx is not None and resub_idx < len(row):
-                resubmit_raw = row[resub_idx].strip().strip('"')
-            student_gc[label] = {
-                'original': original_raw,
-                'resubmit': resubmit_raw,
-            }
+        for label, a in zip(gc_labels, plan):
+            original, resubmit = gc_layout.row_values(a, row)
+            student_gc[label] = {'original': original, 'resubmit': resubmit}
         gc_data[sid] = student_gc
     return gc_data, gc_labels
 

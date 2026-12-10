@@ -14,9 +14,11 @@ Run with:
     streamlit run engagement_pulse_check.py
 """
 
+import importlib
 import io
 import re
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import pdfplumber
 import streamlit as st
@@ -24,6 +26,21 @@ import xlrd
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+
+from student_tracker.parsers import gc_layout
+
+
+def _fresh(module):
+    """Reload `module` if its file changed since it was loaded (Streamlit Cloud
+    keeps imported modules across redeploys - see pages/3_Student_Tracker.py)."""
+    stamp = Path(module.__file__).stat().st_mtime
+    if getattr(module, "_loaded_mtime", None) != stamp:
+        module = importlib.reload(module)
+        module._loaded_mtime = stamp
+    return module
+
+
+gc_layout = _fresh(gc_layout)
 
 
 def dfmt(d, fmt):
@@ -290,7 +307,7 @@ def _parse_date(s):
 
 
 # ===========================================================================
-# GRADE CENTRE PARSING  (mirrors engagement_report_app.py)
+# GRADE CENTRE PARSING  (mirrors pages/1_Engagement_Report.py)
 # ===========================================================================
 def load_grade_centre(file_bytes):
     import csv as _csv
@@ -314,53 +331,11 @@ def load_grade_centre(file_bytes):
             avail_col = i
             break
 
-    def short_name(h):
-        return h.split('[')[0].strip() if '[' in h else h.strip()
-
-    primary_cols = []
-    resubmit_cols = []
-    for i, h in enumerate(headers):
-        sn = short_name(h).lower()
-        if not sn.startswith('assessment'):
-            continue
-        if 'resubmit' in sn or 'resubmission' in sn:
-            resubmit_cols.append((i, short_name(h)))
-        else:
-            primary_cols.append((i, short_name(h)))
-    collated_nums = set()
-    for _, name in primary_cols:
-        if 'collated' in name.lower() or 'total' in name.lower().split('assessment')[-1]:
-            m = re.search(r'Assessment\s+(\d+)', name, re.IGNORECASE)
-            if m:
-                collated_nums.add(m.group(1))
-    selected = []
-    seen_nums = set()
-    for i, name in primary_cols:
-        m = re.search(r'Assessment\s+(\d+)', name, re.IGNORECASE)
-        if not m:
-            continue
-        num = m.group(1)
-        is_collated = ('collated' in name.lower()
-                       or 'total' in name.lower().split('assessment')[-1].split(':')[0])
-        if num in collated_nums:
-            if is_collated and num not in seen_nums:
-                selected.append((i, name, num))
-                seen_nums.add(num)
-        else:
-            if num not in seen_nums:
-                selected.append((i, name, num))
-                seen_nums.add(num)
-    selected.sort(key=lambda x: int(x[2]))
-    resub_map = {}
-    for i, name in resubmit_cols:
-        m = re.search(r'Assessment\s+(\d+)', name, re.IGNORECASE)
-        if m:
-            num = m.group(1)
-            if num in seen_nums:
-                resub_map[num] = i
-    gc_labels = [f'AS{num}' for _, _, num in selected]
-    gc_col_indices = [i for i, _, _ in selected]
-    gc_nums = [num for _, _, num in selected]
+    # Which columns hold each assessment's submission: see
+    # student_tracker/parsers/gc_layout.py (shared with the Engagement Report
+    # and the Student Tracker).
+    plan = gc_layout.plan(headers)
+    gc_labels = [f'AS{a.num}' for a in plan]
     gc_data = {}
     for row in rows:
         if len(row) <= sid_col:
@@ -375,25 +350,22 @@ def load_grade_centre(file_bytes):
         if 'PreviewUser' in (row[0] if row else ''):
             continue
         student_gc = {}
-        for label, col_idx, num in zip(gc_labels, gc_col_indices, gc_nums):
-            val = row[col_idx].strip().strip('"') if col_idx < len(row) else ''
-            resub_idx = resub_map.get(num)
-            if resub_idx is not None and resub_idx < len(row):
-                resub_val = row[resub_idx].strip().strip('"')
-                if resub_val:
-                    rv = resub_val.lower()
-                    if 'needs grading' in rv or 'needs marking' in rv:
-                        val = 'Resubmitted (Needs Grading)'
-                    elif 'unsatisf' in rv:
-                        val = 'Resub Fail (Unsatisfactory)'
-                    elif 'satisf' in rv:
-                        val = 'Resubmitted (Satisfactory)'
-                    else:
-                        try:
-                            score = float(resub_val)
-                            val = f'Resubmitted ({resub_val})' if score >= 50 else f'Resub Fail ({resub_val})'
-                        except ValueError:
-                            val = f'Resubmitted ({resub_val})'
+        for label, a in zip(gc_labels, plan):
+            val, resub_val = gc_layout.row_values(a, row)
+            if resub_val:
+                rv = resub_val.lower()
+                if 'needs grading' in rv or 'needs marking' in rv:
+                    val = 'Resubmitted (Needs Grading)'
+                elif 'unsatisf' in rv:
+                    val = 'Resub Fail (Unsatisfactory)'
+                elif 'satisf' in rv:
+                    val = 'Resubmitted (Satisfactory)'
+                else:
+                    try:
+                        score = float(resub_val)
+                        val = f'Resubmitted ({resub_val})' if score >= 50 else f'Resub Fail ({resub_val})'
+                    except ValueError:
+                        val = f'Resubmitted ({resub_val})'
             student_gc[label] = 'No Submission' if val == '' else val
         gc_data[sid] = student_gc
     return gc_data, gc_labels

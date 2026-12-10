@@ -6,22 +6,28 @@ Columns:
   then a variable number of gradebook columns of the form:
       "Item Name [Total Pts: X type] |item_id"
 
-Per the spec, ONLY columns whose Item Name starts with 'Assessment '
-(case-insensitive) are treated as summative assessments. Sub-items
+Which columns hold each assessment's submission is decided by
+parsers/gc_layout.py (shared with the Engagement Report): one entry per
+assessment number, read from its "Assessment N" column or, in the Summer 2026
+layout, its "Submission link for Assessment N" columns. Sub-items
 ('Career Planning', 'Self-Assessment Survey' etc.), formative
 'Complete/Incomplete' items and calculated columns ('Weighted Total',
 'Total Column', 'Program Code') are excluded.
 """
 
 import re
+
+import numpy as np
 import pandas as pd
 
-ASSESSMENT_RE = re.compile(r"^assessment\s", re.IGNORECASE)
-RESUBMISSION_RE = re.compile(r"resubmission", re.IGNORECASE)
+from student_tracker.parsers import gc_layout
+
 COLUMN_META_RE = re.compile(r"^(.*?)\s*\[Total Pts:\s*([^\]]+)\]\s*\|(\d+)\s*$")
 # Values commonly used in non-numeric (Satisfactory-standard) assessments
 # that nevertheless indicate a submission was made.
-TEXT_SUBMITTED_VALUES = {"satisfactory", "unsatisfactory", "complete", "incomplete"}
+TEXT_SUBMITTED_VALUES = {
+    "satisfactory", "unsatisfactory", "complete", "incomplete", "needs grading", "needs marking",
+}
 
 
 def _parse_column_name(col: str) -> dict | None:
@@ -35,56 +41,43 @@ def _parse_column_name(col: str) -> dict | None:
     return {"name": name, "type_str": type_str, "item_id": item_id, "raw": col}
 
 
-def identify_assessment_columns(columns: list[str]) -> list[dict]:
-    """Return the list of summative-assessment column descriptors.
-
-    Excludes 'Resubmission' link columns (treated as repeats of the
-    original assessment, not separate items).
-    """
-    out = []
-    for c in columns:
-        meta = _parse_column_name(c)
-        if not meta:
-            continue
-        if not ASSESSMENT_RE.match(meta["name"]):
-            continue
-        if RESUBMISSION_RE.search(meta["name"]):
-            continue
-        out.append(meta)
-    return out
-
-
 def parse(path: str) -> dict:
     """Parse the Grade Centre file.
 
     Returns a dict with:
       'students': DataFrame keyed by student_code with last_access (datetime)
-                  and one column per summative assessment (raw value as
-                  parsed: numeric where possible, else original string,
-                  NaN where not submitted).
-      'assessments': list of column descriptors {name, type_str, item_id}.
+                  and one column per assessment (value as text, NaN where
+                  nothing was submitted).
+      'assessments': list of column descriptors {name, type_str, item_id, raw}.
     """
-    df = pd.read_csv(path, sep="\t", encoding="utf-16")
-
-    # Drop trailing all-NaN columns (the 'Unnamed: 22' / 'Unnamed: 23' artefacts)
-    df = df.dropna(axis=1, how="all")
+    df = pd.read_csv(path, sep="\t", encoding="utf-16", dtype=str, keep_default_na=False)
 
     if "Username" not in df.columns:
         raise ValueError("Grade centre export missing 'Username' column.")
 
-    df = df.rename(columns={"Username": "student_code"})
-    df["student_code"] = df["student_code"].astype(str).str.strip()
+    headers = df.columns.tolist()
+    rows = df.values.tolist()
+    plan = gc_layout.plan(headers)
+
+    students = pd.DataFrame({"student_code": df["Username"].astype(str).str.strip()})
     if "Last Access" in df.columns:
-        df["last_access"] = pd.to_datetime(df["Last Access"], errors="coerce")
+        students["last_access"] = pd.to_datetime(df["Last Access"], errors="coerce")
     else:
-        df["last_access"] = pd.NaT
+        students["last_access"] = pd.NaT
 
-    assessments = identify_assessment_columns(df.columns.tolist())
-
-    keep_cols = ["student_code", "last_access"] + [a["raw"] for a in assessments]
-    students = df[keep_cols].copy()
-    rename_map = {a["raw"]: a["name"] for a in assessments}
-    students = students.rename(columns=rename_map)
+    assessments = []
+    for a in plan:
+        vals = [gc_layout.row_values(a, r)[0] for r in rows]
+        students[a.name] = [v if v else np.nan for v in vals]
+        src = a.original[0]
+        meta = _parse_column_name(headers[src.index]) or {"item_id": "", "raw": headers[src.index]}
+        assessments.append({
+            "name": a.name,
+            # Submission-link values are Satisfactory/Unsatisfactory, not a score
+            "type_str": "" if a.links else src.type_str,
+            "item_id": meta["item_id"],
+            "raw": meta["raw"],
+        })
 
     # Keep raw values; numeric coercion happens at score-calculation time so
     # that text values like "Satisfactory" are still detected as submissions.
