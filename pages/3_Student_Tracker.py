@@ -41,6 +41,7 @@ import streamlit as st
 from student_tracker import activity_metrics as am
 from student_tracker import activity_report
 from student_tracker.parsers import activity_log as p_activity
+from student_tracker.parsers import gc_layout
 from student_tracker.parsers import grade_centre as p_grade
 from student_tracker.parsers import roster as p_roster
 
@@ -59,11 +60,12 @@ def _fresh(module):
     return module
 
 
-p_activity, p_grade, p_roster, am, activity_report = (
-    _fresh(m) for m in (p_activity, p_grade, p_roster, am, activity_report)
+# gc_layout first: grade_centre reads it, so a reloaded grade_centre picks up the new one.
+gc_layout, p_activity, p_grade, p_roster, am, activity_report = (
+    _fresh(m) for m in (gc_layout, p_activity, p_grade, p_roster, am, activity_report)
 )
 # Passed to the cached parsers so a changed parser doesn't serve old results.
-SRC_STAMP = tuple(m._loaded_mtime for m in (p_activity, p_grade, p_roster))
+SRC_STAMP = tuple(m._loaded_mtime for m in (gc_layout, p_activity, p_grade, p_roster))
 
 st.set_page_config(page_title="Student Engagement Tracker", layout="wide")
 

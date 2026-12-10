@@ -9,14 +9,29 @@ import streamlit as st
 
 try:
     import pandas as pd
-    import io, os, re
+    import importlib, io, os, re
     from datetime import datetime
+    from pathlib import Path
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
+    from student_tracker.parsers import gc_layout
 except Exception as e:
     st.error(f"Import error: {e}")
     st.stop()
+
+
+def _fresh(module):
+    """Reload `module` if its file changed since it was loaded (Streamlit Cloud
+    keeps imported modules across redeploys - see pages/3_Student_Tracker.py)."""
+    stamp = Path(module.__file__).stat().st_mtime
+    if getattr(module, "_loaded_mtime", None) != stamp:
+        module = importlib.reload(module)
+        module._loaded_mtime = stamp
+    return module
+
+
+gc_layout = _fresh(gc_layout)
 
 
 # -- Styles (deferred to avoid module-level openpyxl issues) -----------------
@@ -51,10 +66,11 @@ def parse_gc(uploaded_file):
     uploaded_file.seek(0)
     for enc in ['utf-16-le', 'utf-16', 'utf-8']:
         try:
-            df = pd.read_csv(io.BytesIO(content), encoding=enc, sep='\t', quotechar='"')
+            df = pd.read_csv(io.BytesIO(content), encoding=enc, sep='\t', quotechar='"',
+                             dtype=str, keep_default_na=False)
             if 'Username' in df.columns:
                 df['Username'] = df['Username'].astype(str).str.strip()
-                return df
+                return _one_column_per_assessment(df)
         except Exception:
             continue
     st.error("Could not parse GC file. Check encoding.")
@@ -73,10 +89,28 @@ def extract_subject(filename):
     return m.group(1).upper() if m else 'UNKNOWN'
 
 
+GRADEBOOK_COL_RE = re.compile(r'\|\s*\d+\s*$')
+
+
+def _one_column_per_assessment(df):
+    """Swap the gradebook columns for one column per assessment, named
+    e.g. 'Assessment 2: Learning Contract', holding the student's submission
+    ('' when there is none). Which columns hold it is decided by
+    student_tracker/parsers/gc_layout.py, shared with the other reports: in
+    the Summer 2026 layout that's the "Submission link" columns, not the
+    calculated "Max of all submissions/RePS" ones that read 0.00 for everyone."""
+    headers = df.columns.tolist()
+    rows = df.values.tolist()
+    out = df[[c for c in headers if not GRADEBOOK_COL_RE.search(c)]].copy()
+    plan = gc_layout.plan(headers)
+    for a in plan:
+        out[a.name] = [gc_layout.row_values(a, r)[0] for r in rows]
+    out.attrs['assessments'] = [a.name for a in plan]
+    return out
+
+
 def get_assessment_cols(df):
-    return [c for c in df.columns
-            if c.lower().startswith('assessment')
-            and 'resubmission' not in c.lower()]
+    return list(df.attrs.get('assessments', []))
 
 
 def short_name(col):
